@@ -1,0 +1,63 @@
+# Purpose: build only the Moes/Zemismart battery scene switches (Silabs ZS3L).
+# Use: push to the branch battery-switch-fixes, then download the artifact.
+# The workflow does not commit anything to the repository.
+name: Build battery switches
+
+on:
+  push:
+    branches:
+      - battery-switch-fixes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make python3 python3-venv yq unzip wget gcc-arm-none-eabi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Cache Silicon Labs tools
+        uses: actions/cache@v4
+        with:
+          path: silabs_tools
+          key: silabs-tools-2025.6.2
+
+      - name: Install SDK and toolchain
+        run: make silabs/tools/all setup_venv
+
+      - name: Build
+        run: |
+          source .venv/bin/activate
+          mkdir -p out
+          for BOARD in REMOTE_MOES_SWITCH_A_TS0041 REMOTE_MOES_SWITCH_A_TS0044; do
+            BOARD=$BOARD DEVICE_TYPE=end_device make board/build
+            mkdir -p "out/$BOARD"
+            cp bin/end_device/${BOARD}_END_DEVICE/* "out/$BOARD/"
+            cp build/silabs/zigbee/build/release/zigbee.{out,map} "out/$BOARD/"
+          done
+          ls -lR out
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: battery-switches
+          path: out
+          if-no-files-found: error
