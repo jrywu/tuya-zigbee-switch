@@ -156,3 +156,7 @@ define:
     value: '1'
   - name: END_DEVICE
     value: '1'
+  # Use only the coordinator as the OTA server. Some routers, such as the
+  # Aqara lumi.dimmer.rcbac1, also answer the OTA server search.
+  - name: IGNORE_NON_TRUST_CENTER
+    value: '1'
