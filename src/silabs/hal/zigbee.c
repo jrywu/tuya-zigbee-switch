@@ -1,4 +1,4 @@
-#include "hal/zigbee.h"
+﻿#include "hal/zigbee.h"
 
 #include "app/framework/include/af.h"
 #include "app/framework/plugin/ota-client/ota-client.h"
@@ -455,14 +455,15 @@ hal_zigbee_send_report_attr(uint8_t endpoint, uint16_t cluster_id,
     if (value_len)
         memmove(&buf[3], value, value_len);
 
-    sl_status_t st =
+    // The fill call returns the message length. A length of 0 means failure.
+    uint16_t msg_len =
         sl_zigbee_af_fill_command_global_server_to_client_report_attributes(
             cluster_id, buf, 3 + value_len);
-    if (st != SL_STATUS_OK)
+    if (msg_len == 0)
         return HAL_ZIGBEE_ERR_SEND_FAILED;
 
     sl_zigbee_af_set_command_endpoints(endpoint, endpoint);
-    st = sl_zigbee_af_send_command_unicast_to_bindings();
+    sl_status_t st = sl_zigbee_af_send_command_unicast_to_bindings();
     return (st == SL_STATUS_OK) ? HAL_ZIGBEE_OK : HAL_ZIGBEE_ERR_SEND_FAILED;
 }
 
