@@ -1,4 +1,4 @@
-#ifndef _STACK_CFG_H_
+﻿#ifndef _STACK_CFG_H_
 #define _STACK_CFG_H_
 
 /*
@@ -31,8 +31,9 @@
 /* APS: Maximum number of group entries (8 endpoints per group) */
 #define APS_GROUP_TABLE_NUM        8
 
-/* APS: Maximum number of binding table entries */
-#define APS_BINDING_TABLE_NUM      32
+/* APS: Maximum number of binding table entries.
+ * A 4-button remote needs 33 entries: 25 from ZHA and 8 for direct bindings. */
+#define APS_BINDING_TABLE_NUM      40
 
 /*
  * Automatic Configuration

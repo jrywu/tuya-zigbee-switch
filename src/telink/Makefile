@@ -67,7 +67,7 @@ GCC_FLAGS := \
 	-MMD \
 	-MP
 
-LNK_FLAGS := --gc-sections -nostartfiles 
+LNK_FLAGS := --gc-sections -nostartfiles --wrap=zb_zdoMatchDescReq
 
 ASM_FLAGS := \
 	-fomit-frame-pointer \

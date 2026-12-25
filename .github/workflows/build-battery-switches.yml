@@ -1,4 +1,4 @@
-# Purpose: build only the Moes/Zemismart battery scene switches (Silabs ZS3L).
+# Purpose: build only the battery scene switches: Moes/Zemismart (Silabs ZS3L) and ZG-101ZS (Telink TLSR8253).
 # Use: push to the branch battery-switch-fixes, then download the artifact.
 # The workflow does not commit anything to the repository.
 name: Build battery switches
@@ -59,5 +59,59 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: battery-switches
+          path: out
+          if-no-files-found: error
+
+  build-telink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make python3 python3-venv yq unzip wget curl bzip2
+
+      - name: Cache Telink tools
+        uses: actions/cache@v4
+        with:
+          path: telink_tools
+          key: telink-tools-v3.7.2.0
+
+      - name: Install SDK and toolchain
+        run: make telink/tools/all setup_venv
+
+      - name: Build
+        run: |
+          source .venv/bin/activate
+          BOARD=REMOTE_HOBEIAN_TS0044
+          BOARD=$BOARD DEVICE_TYPE=end_device make board/build
+          mkdir -p "out/$BOARD"
+          cp bin/end_device/${BOARD}_END_DEVICE/* "out/$BOARD/"
+          cp build/telink/tlc_switch.elf "out/$BOARD/"
+          ls -lR out
+
+      # Build the upstream version too, to compare the RAM use of the two builds.
+      - name: Compare the RAM use with upstream
+        run: |
+          source .venv/bin/activate
+          NM=$PWD/telink_tools/toolchain/tc32/bin/tc32-elf-nm
+          git worktree add ../base e0bd7f76
+          ln -s "$PWD/telink_tools" ../base/telink_tools
+          (cd ../base && BOARD=REMOTE_HOBEIAN_TS0044 DEVICE_TYPE=end_device make board/build > /dev/null)
+          for F in ../base/build/telink/tlc_switch.elf build/telink/tlc_switch.elf; do
+            echo "== $F"
+            $NM $F | grep -E " (_end_bss_|_ram_end_|_stack_end_|_bin_size_|__wrap_zb_zdoMatchDescReq)$"
+          done
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: battery-switches-telink
           path: out
           if-no-files-found: error
