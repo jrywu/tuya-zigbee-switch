@@ -156,20 +156,29 @@ typedef enum {
  */
 hal_zigbee_status_t hal_zigbee_send_cmd_to_bindings(const hal_zigbee_cmd *cmd);
 
+/** Address of one endpoint on another device */
+typedef struct {
+    uint16_t short_addr;
+    uint8_t  endpoint;
+} hal_zigbee_node;
+
 /**
- * Function called when a bound device answers hal_zigbee_read_attr_from_bindings
+ * Function called when a device answers hal_zigbee_read_attr_from_bindings or
+ * hal_zigbee_read_attr_from_nodes
  * @param endpoint Local endpoint that sent the read request
  * @param cluster_id Cluster that was read
+ * @param source Device that answers
  * @param payload Raw ZCL Read Attributes Response records
  * @param payload_len Size of payload in bytes
  */
 typedef void (*hal_read_attr_rsp_callback_t)(uint8_t endpoint,
                                              uint16_t cluster_id,
+                                             hal_zigbee_node source,
                                              const uint8_t *payload,
                                              uint16_t payload_len);
 
 /**
- * Register callback for answers to hal_zigbee_read_attr_from_bindings
+ * Register callback for answers to the read requests below
  * @param callback Function to call for each answer
  */
 void hal_zigbee_register_on_read_attr_rsp_callback(
@@ -187,6 +196,20 @@ void hal_zigbee_register_on_read_attr_rsp_callback(
 hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
                                                        uint16_t cluster_id,
                                                        uint16_t attribute_id);
+
+/**
+ * Ask the given devices for one attribute value, one unicast for each device.
+ * Only answers to the most recent request reach the callback.
+ * @param endpoint Source endpoint
+ * @param cluster_id Cluster to read
+ * @param attribute_id Attribute to read
+ * @param nodes Devices to ask
+ * @param nodes_cnt Number of devices
+ * @return HAL_ZIGBEE_OK if at least one request was sent, error code otherwise
+ */
+hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
+    uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
+    const hal_zigbee_node *nodes, uint8_t nodes_cnt);
 
 /** Ask the parent for pending messages now instead of at the next poll.
  *

@@ -321,19 +321,20 @@ static int cmd_zcl_cmd_no_activity(int argc, char **argv) {
 
 static int cmd_zcl_read_rsp(int argc, char **argv) {
     uint8_t  ep;
-    uint16_t cluster;
+    uint16_t cluster, short_addr;
     uint8_t  payload[64];
     int      payload_len = 0;
 
-    if (argc < 3 || argc - 3 > (int)sizeof(payload) ||
-        parse_u8_dec(argv[1], &ep) || parse_u16_hex(argv[2], &cluster)) {
-        fprintf(stderr, "Usage: zcl_read_rsp <ep:dec> <cluster:hex> "
+    if (argc < 4 || argc - 4 > (int)sizeof(payload) ||
+        parse_u8_dec(argv[1], &ep) || parse_u16_hex(argv[2], &cluster) ||
+        parse_u16_hex(argv[3], &short_addr)) {
+        fprintf(stderr, "Usage: zcl_read_rsp <ep:dec> <cluster:hex> <addr:hex> "
                 "[payload:hex_bytes...]\n");
         io_res_err("usage");
         return -1;
     }
 
-    for (int i = 3; i < argc; i++) {
+    for (int i = 4; i < argc; i++) {
         uint16_t byte_val;
         if (parse_u16_hex(argv[i], &byte_val) || byte_val > 0xFF) {
             io_res_err("bad_payload_byte=%s", argv[i]);
@@ -342,7 +343,8 @@ static int cmd_zcl_read_rsp(int argc, char **argv) {
         payload[payload_len++] = (uint8_t)byte_val;
     }
 
-    stub_zigbee_simulate_read_attr_rsp(ep, cluster, payload, payload_len);
+    stub_zigbee_simulate_read_attr_rsp(ep, cluster, short_addr, payload,
+                                       payload_len);
     io_res_ok(NULL);
     return 0;
 }

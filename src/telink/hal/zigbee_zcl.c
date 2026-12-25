@@ -325,6 +325,17 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
     return HAL_ZIGBEE_ERR_SEND_FAILED;
 }
 
+hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
+    uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
+    const hal_zigbee_node *nodes, uint8_t nodes_cnt) {
+    (void)endpoint;
+    (void)cluster_id;
+    (void)attribute_id;
+    (void)nodes;
+    (void)nodes_cnt;
+    return HAL_ZIGBEE_ERR_SEND_FAILED;
+}
+
 void hal_zigbee_request_pending_data(void) {
 }
 

@@ -9,7 +9,7 @@
 #include <string.h>
 
 #define MAX_CLUSTERS    32
-#define MAX_ATTRS       128
+#define MAX_ATTRS       144
 
 sl_zigbee_af_endpoint_type_t      endpoint_type_buffer[ZCL_FIXED_ENDPOINT_COUNT];
 sl_zigbee_af_cluster_t            clusters_buffer[MAX_CLUSTERS];
@@ -76,20 +76,28 @@ static uint32_t on_command_callback(sl_service_opcode_t opcode,
 
 static hal_read_attr_rsp_callback_t read_attr_rsp_callback = NULL;
 static uint16_t read_attr_cluster_id = 0;
-static uint8_t  read_attr_sequence   = 0;
+// One request can use several consecutive sequence numbers
+static uint8_t read_attr_first_sequence  = 0;
+static uint8_t read_attr_sequences_count = 0;
 
-// Returns true for an answer to hal_zigbee_read_attr_from_bindings. A late
-// answer to an older request is dropped, because its value can be outdated.
+// Returns true for an answer to a read request of this device. A late answer
+// to an older request is dropped, because its value can be outdated.
 static bool handle_read_attr_rsp(const sl_zigbee_af_cluster_command_t *cmd) {
     if (read_attr_rsp_callback == NULL || cmd->clusterSpecific ||
         cmd->commandId != ZCL_READ_ATTRIBUTES_RESPONSE_COMMAND_ID ||
         cmd->apsFrame->clusterId != read_attr_cluster_id) {
         return false;
     }
-    if (cmd->seqNum == read_attr_sequence &&
+    uint8_t offset = (uint8_t)(cmd->seqNum - read_attr_first_sequence) &
+                     SL_ZIGBEE_AF_ZCL_SEQUENCE_MASK;
+    if (offset < read_attr_sequences_count &&
         cmd->bufLen > cmd->payloadStartIndex) {
+        hal_zigbee_node source = {
+            .short_addr = cmd->source,
+            .endpoint   = cmd->apsFrame->sourceEndpoint,
+        };
         read_attr_rsp_callback(cmd->apsFrame->destinationEndpoint,
-                               cmd->apsFrame->clusterId,
+                               cmd->apsFrame->clusterId, source,
                                cmd->buffer + cmd->payloadStartIndex,
                                cmd->bufLen - cmd->payloadStartIndex);
     }
@@ -467,11 +475,12 @@ void hal_zigbee_register_on_read_attr_rsp_callback(
     read_attr_rsp_callback = callback;
 }
 
-hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
-                                                       uint16_t cluster_id,
-                                                       uint16_t attribute_id) {
-    uint8_t payload[2] = { (uint8_t)(attribute_id & 0xFF),
-                           (uint8_t)(attribute_id >> 8) };
+static hal_zigbee_cmd build_read_attr_cmd(uint8_t endpoint, uint16_t cluster_id,
+                                          uint16_t attribute_id) {
+    static uint8_t payload[2];
+
+    payload[0] = (uint8_t)(attribute_id & 0xFF);
+    payload[1] = (uint8_t)(attribute_id >> 8);
 
     hal_zigbee_cmd cmd = {
         .endpoint            = endpoint,
@@ -485,14 +494,55 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
         .payload_len         = sizeof(payload),
     };
 
+    return cmd;
+}
+
+hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
+                                                       uint16_t cluster_id,
+                                                       uint16_t attribute_id) {
+    hal_zigbee_cmd      cmd    = build_read_attr_cmd(endpoint, cluster_id, attribute_id);
     hal_zigbee_status_t status = hal_zigbee_send_cmd_to_bindings(&cmd);
 
     if (status == HAL_ZIGBEE_OK) {
         // One sequence number is used for all bindings of the request.
-        read_attr_cluster_id = cluster_id;
-        read_attr_sequence   = sl_zigbee_af_get_last_sequence_number();
+        read_attr_cluster_id      = cluster_id;
+        read_attr_first_sequence  = sl_zigbee_af_get_last_sequence_number();
+        read_attr_sequences_count = 1;
     }
     return status;
+}
+
+hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
+    uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
+    const hal_zigbee_node *nodes, uint8_t nodes_cnt) {
+    if (sl_zigbee_af_network_state() != SL_ZIGBEE_JOINED_NETWORK)
+        return HAL_ZIGBEE_ERR_NOT_JOINED;
+
+    hal_zigbee_cmd cmd  = build_read_attr_cmd(endpoint, cluster_id, attribute_id);
+    uint8_t        sent = 0;
+
+    read_attr_cluster_id      = cluster_id;
+    read_attr_sequences_count = 0;
+
+    // The answer confirms the delivery. Without APS retries, the parent does
+    // not have to store an extra APS acknowledgement for each request.
+    sl_zigbee_af_set_retry_override(SL_ZIGBEE_AF_RETRY_OVERRIDE_UNSET);
+    for (uint8_t i = 0; i < nodes_cnt; i++) {
+        fill_cmd(&cmd);
+        sl_zigbee_af_set_command_endpoints(endpoint, nodes[i].endpoint);
+        if (i == 0) {
+            read_attr_first_sequence = sl_zigbee_af_get_last_sequence_number();
+        }
+        read_attr_sequences_count++;
+        if (sl_zigbee_af_send_command_unicast(SL_ZIGBEE_OUTGOING_DIRECT,
+                                              nodes[i].short_addr) ==
+            SL_STATUS_OK) {
+            sent++;
+        }
+    }
+    sl_zigbee_af_set_retry_override(SL_ZIGBEE_AF_RETRY_OVERRIDE_NONE);
+
+    return sent > 0 ? HAL_ZIGBEE_OK : HAL_ZIGBEE_ERR_SEND_FAILED;
 }
 
 hal_zigbee_status_t

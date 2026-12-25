@@ -38,6 +38,7 @@ stub_zigbee_simulate_command_without_activity(uint8_t endpoint,
 void stub_simulate_zigbee_attribute_write(uint8_t endpoint, uint16_t cluster_id,
                                           uint16_t attribute_id);
 void stub_zigbee_simulate_read_attr_rsp(uint8_t endpoint, uint16_t cluster_id,
+                                        uint16_t short_addr,
                                         const uint8_t *payload,
                                         uint16_t payload_len);
 

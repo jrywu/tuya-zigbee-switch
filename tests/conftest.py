@@ -389,10 +389,12 @@ class Device:
     def count_events(self, kind: str) -> int:
         return sum(1 for evt in self._events if evt.kind == kind)
 
-    def receive_read_rsp(self, endpoint: int, cluster: int, payload: bytes) -> None:
+    def receive_read_rsp(
+        self, endpoint: int, cluster: int, payload: bytes, addr: int = 0x1001
+    ) -> None:
         """Simulate an answer of a bound device to a Read Attributes request"""
         data = " ".join(f"{b:02X}" for b in payload)
-        res = self.p.exec(f"zcl_read_rsp {endpoint} 0x{cluster:04X} {data}")
+        res = self.p.exec(f"zcl_read_rsp {endpoint} 0x{cluster:04X} 0x{addr:04X} {data}")
         assert res.ok, res.payload
 
     # Relay helpers:

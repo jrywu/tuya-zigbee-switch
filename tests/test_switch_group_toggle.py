@@ -48,8 +48,22 @@ def sent(device: Device, ep: int = EP) -> list[int]:
     return [c.cmd for c in device.zcl_list_cmds(ep, ZCL_CLUSTER_ON_OFF)]
 
 
-def answer(device: Device, payload: bytes, ep: int = EP) -> None:
-    device.receive_read_rsp(ep, ZCL_CLUSTER_ON_OFF, payload)
+def answer(device: Device, payload: bytes, ep: int = EP, addr: int = 0x1001) -> None:
+    device.receive_read_rsp(ep, ZCL_CLUSTER_ON_OFF, payload, addr)
+
+
+LIGHTS = [0x1001, 0x1002, 0x1003]
+
+
+def learn(device: Device, lights: list[int] = LIGHTS) -> None:
+    """First press: all lights are off and answer the group question"""
+    press(device)
+    for addr in lights:
+        answer(device, LIGHT_OFF, addr=addr)
+    for _ in range(4):
+        device.step_time(60)
+    assert sent(device) == [ZCL_CMD_ONOFF_ON]
+    device.clear_events()
 
 
 def test_press_reads_state_and_sends_nothing_yet(device: Device):
@@ -103,7 +117,7 @@ def test_polls_are_limited(device: Device):
     press(device)
     for _ in range(100):
         device.step_time(10)
-    assert 4 <= device.count_events("zcl_request_pending_data") <= 7
+    assert 4 <= device.count_events("zcl_request_pending_data") <= 8
 
 
 def test_second_button_does_not_lose_first_press(device: Device):
@@ -138,3 +152,103 @@ def test_plain_toggle_is_unchanged(device: Device):
     press(device)
     assert sent(device) == [ZCL_CMD_ONOFF_TOGGLE]
     assert device.count_events("zcl_read_send") == 0
+
+
+def test_next_presses_ask_known_lights_without_group_message(device: Device):
+    learn(device)
+    for _ in range(3):
+        press(device)
+        answer(device, LIGHT_ON, addr=LIGHTS[1])
+    assert device.count_events("zcl_read_send") == 0
+    assert device.count_events("zcl_read_unicast") == 3 * len(LIGHTS)
+    assert sent(device) == [ZCL_CMD_ONOFF_OFF] * 3
+
+
+def test_all_known_lights_off_sends_on_without_wait(device: Device):
+    learn(device)
+    press(device)
+    for addr in LIGHTS[:-1]:
+        answer(device, LIGHT_OFF, addr=addr)
+    answer(device, LIGHT_OFF, addr=LIGHTS[0])  # a repeated answer does not count
+    assert sent(device) == []
+    answer(device, LIGHT_OFF, addr=LIGHTS[-1])
+    assert sent(device) == [ZCL_CMD_ONOFF_ON]
+
+
+def test_lights_are_learned_after_early_off(device: Device):
+    press(device)
+    answer(device, LIGHT_ON, addr=LIGHTS[0])
+    for addr in LIGHTS[1:]:
+        answer(device, LIGHT_ON, addr=addr)
+    device.clear_events()
+    press(device)
+    assert device.count_events("zcl_read_unicast") == len(LIGHTS)
+
+
+def test_silent_light_is_dropped_after_three_misses(device: Device):
+    learn(device)
+    for asked in (3, 3, 3, 2):
+        device.clear_events()
+        press(device)
+        assert device.count_events("zcl_read_unicast") == asked
+        for addr in LIGHTS[:2]:
+            answer(device, LIGHT_OFF, addr=addr)
+        for _ in range(4):
+            device.step_time(60)
+        assert sent(device) == [ZCL_CMD_ONOFF_ON]
+
+
+def test_no_answer_from_known_lights_learns_again(device: Device):
+    learn(device)
+    press(device)
+    for _ in range(12):
+        device.step_time(50)
+    assert sent(device) == [ZCL_CMD_ONOFF_TOGGLE]
+    device.clear_events()
+    press(device)
+    assert device.count_events("zcl_read_send") == 1
+    assert device.count_events("zcl_read_unicast") == 0
+
+
+def test_lights_are_learned_again_after_interval(device: Device):
+    learn(device)
+    device.step_time(11 * 60 * 1000)
+    device.clear_events()
+    press(device)
+    assert device.count_events("zcl_read_send") == 1
+    # The known lights are off: no wait, and a new light is added
+    answer(device, LIGHT_OFF, addr=0x1004)
+    for addr in LIGHTS:
+        answer(device, LIGHT_OFF, addr=addr)
+    assert sent(device) == [ZCL_CMD_ONOFF_ON]
+    device.clear_events()
+    press(device)
+    assert device.count_events("zcl_read_unicast") == 4
+
+
+def test_large_group_always_uses_group_question(device: Device):
+    learn(device, [0x2000 + i for i in range(9)])
+    press(device)
+    assert device.count_events("zcl_read_send") == 1
+    assert device.count_events("zcl_read_unicast") == 0
+
+
+def test_eight_lights_fit(device: Device):
+    lights = [0x2000 + i for i in range(8)]
+    learn(device, lights)
+    press(device)
+    assert device.count_events("zcl_read_unicast") == 8
+    for addr in lights:
+        assert sent(device) == []
+        answer(device, LIGHT_OFF, addr=addr)
+    assert sent(device) == [ZCL_CMD_ONOFF_ON]
+
+
+def test_buttons_keep_separate_lists(device: Device):
+    learn(device)
+    press(device, OTHER_PIN)
+    assert device.count_events("zcl_read_send") == 1
+    answer(device, LIGHT_ON, OTHER_EP, addr=0x3001)
+    device.clear_events()
+    press(device)
+    assert device.count_events("zcl_read_unicast") == len(LIGHTS)

@@ -234,15 +234,32 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
     return HAL_ZIGBEE_OK;
 }
 
+hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
+    uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
+    const hal_zigbee_node *nodes, uint8_t nodes_cnt) {
+    if (network_status != HAL_ZIGBEE_NETWORK_JOINED) {
+        return HAL_ZIGBEE_ERR_NOT_JOINED;
+    }
+    for (int i = 0; i < nodes_cnt; i++) {
+        io_evt("zcl_read_unicast ep=%u cluster=0x%04X attr=0x%04X addr=0x%04X "
+               "dst_ep=%u", endpoint, cluster_id, attribute_id,
+               nodes[i].short_addr, nodes[i].endpoint);
+    }
+    return HAL_ZIGBEE_OK;
+}
+
 void hal_zigbee_request_pending_data(void) {
     io_evt("zcl_request_pending_data");
 }
 
 void stub_zigbee_simulate_read_attr_rsp(uint8_t endpoint, uint16_t cluster_id,
+                                        uint16_t short_addr,
                                         const uint8_t *payload,
                                         uint16_t payload_len) {
     if (read_attr_rsp_callback != NULL) {
-        read_attr_rsp_callback(endpoint, cluster_id, payload, payload_len);
+        hal_zigbee_node source = { .short_addr = short_addr, .endpoint = 1 };
+        read_attr_rsp_callback(endpoint, cluster_id, source, payload,
+                               payload_len);
     }
 }
 

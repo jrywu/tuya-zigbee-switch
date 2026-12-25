@@ -22,6 +22,15 @@ const uint8_t  long_cluster_binded_mode_long = ZCL_ONOFF_CONFIGURATION_BINDED_MO
 #define MULTISTATE_LONG_PRESS      2
 #define MULTISTATE_POSITION_ON     3
 #define MULTISTATE_POSITION_OFF    4
+#define MULTISTATE_DOUBLE_PRESS    7
+
+// Double press: with a window > 0, a short press is held back until the window
+// after the release ends. A second short press in this time replaces both
+// presses with one double press report.
+#define SHORT_PRESS_IDLE              0
+#define SHORT_PRESS_HELD_BACK         1 // Released, a second press can follow
+#define SHORT_PRESS_SECOND            2 // The second press is down
+#define DOUBLE_PRESS_WINDOW_MAX_MS    1000
 
 extern zigbee_relay_cluster relay_clusters[];
 extern uint8_t relay_clusters_cnt;
@@ -33,6 +42,9 @@ extern uint8_t switch_long_clusters_cnt;
 void switch_cluster_on_button_press(zigbee_switch_cluster *cluster);
 void switch_cluster_on_button_release(zigbee_switch_cluster *cluster);
 void switch_cluster_on_button_long_press(zigbee_switch_cluster *cluster);
+static void switch_cluster_short_press_timeout(void *arg);
+static void switch_cluster_load_double_press_window(
+    zigbee_switch_cluster *cluster);
 
 zigbee_switch_cluster *     switch_cluster_by_endpoint[16];
 zigbee_switch_long_cluster *switch_long_cluster_by_endpoint[16];
@@ -125,6 +137,12 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
         (ev_button_callback_t)switch_cluster_on_button_long_press;
     cluster->button->callback_param = cluster;
 
+    switch_cluster_load_double_press_window(cluster);
+    cluster->short_press_state        = SHORT_PRESS_IDLE;
+    cluster->short_press_task.handler = switch_cluster_short_press_timeout;
+    cluster->short_press_task.arg     = cluster;
+    hal_tasks_init(&cluster->short_press_task);
+
     SETUP_ATTR(0, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_TYPE, ZCL_DATA_TYPE_ENUM8,
                ATTR_READONLY, cluster->mode);
     SETUP_ATTR(1, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_ACTIONS,
@@ -142,11 +160,14 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
                ZCL_DATA_TYPE_UINT8, ATTR_WRITABLE, cluster->level_move_rate);
     SETUP_ATTR(7, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_BINDING_MODE,
                ZCL_DATA_TYPE_ENUM8, ATTR_WRITABLE, cluster->binded_mode);
+    SETUP_ATTR(8, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_PRESS_WINDOW,
+               ZCL_DATA_TYPE_UINT16, ATTR_WRITABLE,
+               cluster->double_press_window_ms);
 
     // Configuration
     endpoint->clusters[endpoint->cluster_count].cluster_id =
         ZCL_CLUSTER_ON_OFF_SWITCH_CONFIG;
-    endpoint->clusters[endpoint->cluster_count].attribute_count = 8;
+    endpoint->clusters[endpoint->cluster_count].attribute_count = 9;
     endpoint->clusters[endpoint->cluster_count].attributes      = cluster->attr_infos;
     endpoint->clusters[endpoint->cluster_count].is_server       = 1;
     endpoint->cluster_count++;
@@ -261,25 +282,107 @@ static void send_onoff_cmd_to_bindings(uint8_t endpoint, uint8_t cmd_id) {
 // Group toggle: read the state of all bound devices, then send one common
 // command. If at least one device is on, all go off. If all are off, all go
 // on. Without an answer, a plain Toggle is sent.
+//
+// Routers forward only about 9 group messages in 9 seconds. A group message for
+// each question would halve the number of possible presses. Therefore the
+// switch asks with a group message only to learn the devices (first press, then
+// again after GROUP_TOGGLE_LEARN_INTERVAL_MS). Other presses ask the known
+// devices with unicasts.
 
 // A battery device gets the answers only when it polls its parent. Do not poll
 // much faster: after 3 failed polls in a row the Silabs SDK starts a search for
 // a new parent. The SDK itself repeats a failed poll after 100 ms.
-#define GROUP_TOGGLE_FIRST_POLL_MS    80
-#define GROUP_TOGGLE_POLL_MS          60
+#define GROUP_TOGGLE_FIRST_POLL_MS        60
+#define GROUP_TOGGLE_POLL_MS              60
 // Time without a new answer after which no more answers are expected
-#define GROUP_TOGGLE_QUIET_MS         100
-#define GROUP_TOGGLE_TIMEOUT_MS       500
+#define GROUP_TOGGLE_QUIET_MS             100
+#define GROUP_TOGGLE_TIMEOUT_MS           500
+#define GROUP_TOGGLE_LEARN_INTERVAL_MS    (10 * 60 * 1000)
+#define GROUP_TOGGLE_MAX_DEVICES          8
+// Forget a device that did not answer this number of times in a row
+#define GROUP_TOGGLE_MAX_MISSES           3
+// Number of buttons with this action that keep their list of devices
+#define GROUP_TOGGLE_MAX_LISTS            4
+
+typedef struct {
+    uint8_t         endpoint;   // 0 = free
+    uint8_t         count;
+    bool            incomplete; // More devices than GROUP_TOGGLE_MAX_DEVICES
+    uint32_t        learned_ms;
+    hal_zigbee_node nodes[GROUP_TOGGLE_MAX_DEVICES];
+    uint8_t         misses[GROUP_TOGGLE_MAX_DEVICES];
+} group_toggle_devices;
+
+static group_toggle_devices group_toggle_lists[GROUP_TOGGLE_MAX_LISTS];
 
 static struct {
-    bool       active;
-    bool       initialized;
-    bool       answered;
-    uint8_t    endpoint;
-    uint32_t   started_ms;
-    uint32_t   last_answer_ms;
-    hal_task_t task;
+    bool                  active;
+    bool                  initialized;
+    bool                  answered;
+    uint8_t               endpoint;
+    uint8_t               expected_mask; // Known devices that must answer
+    uint8_t               answered_mask;
+    uint32_t              started_ms;
+    uint32_t              last_answer_ms;
+    group_toggle_devices *devices;
+    hal_task_t            task;
 } group_toggle;
+
+static group_toggle_devices *group_toggle_find_devices(uint8_t endpoint) {
+    group_toggle_devices *devices = NULL;
+
+    for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
+        if (group_toggle_lists[i].endpoint == endpoint) {
+            return &group_toggle_lists[i];
+        }
+        if (devices == NULL && group_toggle_lists[i].endpoint == 0) {
+            devices = &group_toggle_lists[i];
+        }
+    }
+    if (devices == NULL) {
+        devices = &group_toggle_lists[endpoint % GROUP_TOGGLE_MAX_LISTS];
+    }
+    devices->endpoint   = endpoint;
+    devices->count      = 0;
+    devices->incomplete = false;
+    return devices;
+}
+
+// Returns the bit of the device, or 0 if the list is full
+static uint8_t group_toggle_add_device(group_toggle_devices *devices,
+                                       hal_zigbee_node node) {
+    for (int i = 0; i < devices->count; i++) {
+        if (devices->nodes[i].short_addr == node.short_addr &&
+            devices->nodes[i].endpoint == node.endpoint) {
+            return 1 << i;
+        }
+    }
+    if (devices->count >= GROUP_TOGGLE_MAX_DEVICES) {
+        devices->incomplete = true;
+        return 0;
+    }
+    devices->nodes[devices->count]  = node;
+    devices->misses[devices->count] = 0;
+    return 1 << devices->count++;
+}
+
+static void group_toggle_drop_silent_devices(void) {
+    group_toggle_devices *devices = group_toggle.devices;
+    uint8_t kept = 0;
+
+    for (int i = 0; i < devices->count; i++) {
+        bool missed = (group_toggle.expected_mask & ~group_toggle.answered_mask &
+                       (1 << i)) != 0;
+        uint8_t misses = missed ? devices->misses[i] + 1 : 0;
+        if (misses >= GROUP_TOGGLE_MAX_MISSES) {
+            continue;
+        }
+        devices->nodes[kept]  = devices->nodes[i];
+        devices->misses[kept] = misses;
+        kept++;
+    }
+    devices->count = kept;
+}
 
 static void group_toggle_finish(uint8_t cmd_id) {
     group_toggle.active = false;
@@ -290,25 +393,38 @@ static void group_toggle_finish(uint8_t cmd_id) {
 // An answer with state On ends the request at once. Therefore all answers up
 // to now were Off, or there was no answer.
 static void group_toggle_finish_without_on(void) {
-    group_toggle_finish(group_toggle.answered ? ZCL_CMD_ONOFF_ON
-                                              : ZCL_CMD_ONOFF_TOGGLE);
+    if (group_toggle.answered) {
+        group_toggle_drop_silent_devices();
+        group_toggle_finish(ZCL_CMD_ONOFF_ON);
+    } else {
+        // Learn the devices again at the next press
+        group_toggle.devices->count = 0;
+        group_toggle_finish(ZCL_CMD_ONOFF_TOGGLE);
+    }
 }
 
 static void group_toggle_on_answer(uint8_t endpoint, uint16_t cluster_id,
+                                   hal_zigbee_node source,
                                    const uint8_t *payload,
                                    uint16_t payload_len) {
-    // Record: attribute ID (2 bytes), status, data type, value
-    if (!group_toggle.active || endpoint != group_toggle.endpoint ||
+    if (group_toggle.devices == NULL || endpoint != group_toggle.endpoint ||
         cluster_id != ZCL_CLUSTER_ON_OFF) {
         return;
     }
     // More answers can wait at the parent, which gives one message per poll.
     hal_zigbee_request_pending_data();
 
+    // Record: attribute ID (2 bytes), status, data type, value.
     // The coordinator can be bound too. It answers with an error status.
     if (payload_len < 5 || payload[0] != (ZCL_ATTR_ONOFF & 0xFF) ||
         payload[1] != (ZCL_ATTR_ONOFF >> 8) || payload[2] != 0 ||
         payload[3] != ZCL_DATA_TYPE_BOOLEAN) {
+        return;
+    }
+
+    // Also learn from answers that arrive after the command was sent
+    uint8_t device_bit = group_toggle_add_device(group_toggle.devices, source);
+    if (!group_toggle.active) {
         return;
     }
     if (payload[4] == 1) {
@@ -316,7 +432,14 @@ static void group_toggle_on_answer(uint8_t endpoint, uint16_t cluster_id,
         return;
     }
     group_toggle.answered       = true;
+    group_toggle.answered_mask |= device_bit;
     group_toggle.last_answer_ms = hal_millis();
+
+    // All known devices are off: no need to wait
+    if (group_toggle.expected_mask != 0 && !group_toggle.devices->incomplete &&
+        (group_toggle.expected_mask & ~group_toggle.answered_mask) == 0) {
+        group_toggle_finish_without_on();
+    }
 }
 
 static void group_toggle_handler(void *arg) {
@@ -336,6 +459,21 @@ static void group_toggle_handler(void *arg) {
     hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_POLL_MS);
 }
 
+static hal_zigbee_status_t group_toggle_ask(uint8_t endpoint,
+                                            group_toggle_devices *devices) {
+    uint32_t now = hal_millis();
+
+    if (devices->count > 0 && !devices->incomplete &&
+        now - devices->learned_ms < GROUP_TOGGLE_LEARN_INTERVAL_MS) {
+        return hal_zigbee_read_attr_from_nodes(endpoint, ZCL_CLUSTER_ON_OFF,
+                                               ZCL_ATTR_ONOFF, devices->nodes,
+                                               devices->count);
+    }
+    devices->learned_ms = now;
+    return hal_zigbee_read_attr_from_bindings(endpoint, ZCL_CLUSTER_ON_OFF,
+                                              ZCL_ATTR_ONOFF);
+}
+
 static void group_toggle_start(uint8_t endpoint) {
     if (!group_toggle.initialized) {
         group_toggle.task.handler = group_toggle_handler;
@@ -350,16 +488,21 @@ static void group_toggle_start(uint8_t endpoint) {
         group_toggle_finish_without_on();
     }
 
-    if (hal_zigbee_read_attr_from_bindings(endpoint, ZCL_CLUSTER_ON_OFF,
-                                           ZCL_ATTR_ONOFF) != HAL_ZIGBEE_OK) {
+    group_toggle_devices *devices = group_toggle_find_devices(endpoint);
+
+    if (group_toggle_ask(endpoint, devices) != HAL_ZIGBEE_OK) {
+        devices->count = 0;
         send_onoff_cmd_to_bindings(endpoint, ZCL_CMD_ONOFF_TOGGLE);
         return;
     }
 
-    group_toggle.active     = true;
-    group_toggle.answered   = false;
-    group_toggle.endpoint   = endpoint;
-    group_toggle.started_ms = hal_millis();
+    group_toggle.active        = true;
+    group_toggle.answered      = false;
+    group_toggle.endpoint      = endpoint;
+    group_toggle.devices       = devices;
+    group_toggle.expected_mask = (uint8_t)((1u << devices->count) - 1);
+    group_toggle.answered_mask = 0;
+    group_toggle.started_ms    = hal_millis();
     hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_FIRST_POLL_MS);
 }
 
@@ -488,7 +631,48 @@ void switch_cluster_level_control(zigbee_switch_cluster *cluster,
     }
 }
 
+static void switch_cluster_short_press_action(zigbee_switch_cluster *cluster) {
+    if (cluster->relay_mode == ZCL_ONOFF_CONFIGURATION_RELAY_MODE_SHORT) {
+        switch_cluster_relay_action_on(cluster);
+    }
+    if (cluster->binded_mode == ZCL_ONOFF_CONFIGURATION_BINDED_MODE_SHORT) {
+        send_onoff_action_to_bindings(cluster->endpoint, cluster->action,
+                                      cluster->relay_index);
+    }
+}
+
+// No second press came: do the action of the short press now
+static void switch_cluster_short_press_timeout(void *arg) {
+    zigbee_switch_cluster *cluster = (zigbee_switch_cluster *)arg;
+
+    if (cluster->short_press_state == SHORT_PRESS_HELD_BACK) {
+        cluster->short_press_state = SHORT_PRESS_IDLE;
+        switch_cluster_short_press_action(cluster);
+    }
+}
+
+static void switch_cluster_on_short_release(zigbee_switch_cluster *cluster) {
+    if (cluster->short_press_state == SHORT_PRESS_SECOND) {
+        cluster->short_press_state = SHORT_PRESS_IDLE;
+        cluster->multistate_state  = MULTISTATE_DOUBLE_PRESS;
+        hal_zigbee_notify_attribute_changed(
+            cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
+            ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE, true);
+    } else if (cluster->double_press_window_ms > 0) {
+        cluster->short_press_state = SHORT_PRESS_HELD_BACK;
+        hal_tasks_schedule(&cluster->short_press_task,
+                           cluster->double_press_window_ms);
+    } else {
+        switch_cluster_short_press_action(cluster);
+    }
+}
+
 void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
+    if (cluster->short_press_state == SHORT_PRESS_HELD_BACK) {
+        hal_tasks_unschedule(&cluster->short_press_task);
+        cluster->short_press_state = SHORT_PRESS_SECOND;
+    }
+
     if (cluster->mode == ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE) {
         // Toggle does not support modes (RISE, SHORT, LONG)
         if (cluster->relay_mode != ZCL_ONOFF_CONFIGURATION_RELAY_MODE_DETACHED) {
@@ -535,13 +719,7 @@ void switch_cluster_on_button_release(zigbee_switch_cluster *cluster) {
     }
 
     if (cluster->multistate_state != MULTISTATE_LONG_PRESS) {
-        if (cluster->relay_mode == ZCL_ONOFF_CONFIGURATION_RELAY_MODE_SHORT) {
-            switch_cluster_relay_action_on(cluster);
-        }
-        if (cluster->binded_mode == ZCL_ONOFF_CONFIGURATION_BINDED_MODE_SHORT) {
-            send_onoff_action_to_bindings(cluster->endpoint, cluster->action,
-                                          cluster->relay_index);
-        }
+        switch_cluster_on_short_release(cluster);
     } else {
         // This is end of long press, send zcl_level stop
         switch_cluster_level_stop(cluster, get_long_press_cluster(cluster));
@@ -557,6 +735,12 @@ void switch_cluster_on_button_long_press(zigbee_switch_cluster *cluster) {
     if (cluster->mode == ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE) {
         // Toggle does not support modes (RISE, SHORT, LONG)
         return;
+    }
+
+    // A short press and then a hold: the short press is still due
+    if (cluster->short_press_state == SHORT_PRESS_SECOND) {
+        cluster->short_press_state = SHORT_PRESS_IDLE;
+        switch_cluster_short_press_action(cluster);
     }
 
     zigbee_switch_long_cluster *long_cluster = get_long_press_cluster(cluster);
@@ -629,7 +813,30 @@ void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
             cluster->button->pressed_when_high = 0;
         }
     }
+    if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_DOUBLE_PRESS_WINDOW) {
+        if (cluster->double_press_window_ms > DOUBLE_PRESS_WINDOW_MAX_MS) {
+            cluster->double_press_window_ms = DOUBLE_PRESS_WINDOW_MAX_MS;
+        }
+        hal_nvm_write(NV_ITEM_SWITCH_DOUBLE_PRESS_WINDOW(cluster->switch_idx),
+                      sizeof(cluster->double_press_window_ms),
+                      (uint8_t *)&cluster->double_press_window_ms);
+        return;
+    }
     switch_cluster_store_attrs_to_nv(cluster);
+}
+
+static void switch_cluster_load_double_press_window(
+    zigbee_switch_cluster *cluster) {
+    uint16_t window_ms = 0;
+
+    hal_nvm_status_t st = hal_nvm_read(
+        NV_ITEM_SWITCH_DOUBLE_PRESS_WINDOW(cluster->switch_idx),
+        sizeof(window_ms), (uint8_t *)&window_ms);
+
+    if (st != HAL_NVM_SUCCESS || window_ms > DOUBLE_PRESS_WINDOW_MAX_MS) {
+        window_ms = 0;
+    }
+    cluster->double_press_window_ms = window_ms;
 }
 
 zigbee_switch_cluster_config nv_config_buffer;

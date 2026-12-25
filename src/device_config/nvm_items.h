@@ -1,4 +1,4 @@
-#ifndef DEVICE_CONFIG_NVM_ITEMS_H_
+﻿#ifndef DEVICE_CONFIG_NVM_ITEMS_H_
 #define DEVICE_CONFIG_NVM_ITEMS_H_
 
 #define MAX_RELAYS                       5
@@ -30,5 +30,8 @@
 
 #define NV_ITEM_MULTI_PRESS_RESET_COUNT    33
 #define NV_ITEM_POLL_CONTROL_CONFIG        34
+// Items 35 to 39. A separate item keeps the switch settings of older versions.
+#define NV_ITEM_SWITCH_DOUBLE_PRESS_WINDOW(switch_idx) \
+        (NV_ITEM_POLL_CONTROL_CONFIG + 1 + switch_idx)
 
 #endif /* DEVICE_CONFIG_NVM_ITEMS_H_ */
