@@ -71,6 +71,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Get old file versions only when a step needs them
+          filter: blob:none
 
       - name: Install dependencies
         run: |

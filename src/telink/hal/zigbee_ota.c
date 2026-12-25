@@ -38,7 +38,7 @@ zdo_status_t __wrap_zb_zdoMatchDescReq(u16 dstNwkAddr,
                                        u8 *seqNo, zdo_callback indCb) {
     if (pReq->num_in_clusters == 1 && pReq->num_out_clusters == 0 &&
         pReq->cluster_list[0] == ZCL_CLUSTER_OTA) {
-        dstNwkAddr              = 0x0000;
+        dstNwkAddr = 0x0000;
         pReq->nwk_addr_interest = 0x0000;
     }
     return __real_zb_zdoMatchDescReq(dstNwkAddr, pReq, seqNo, indCb);
