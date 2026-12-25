@@ -279,10 +279,10 @@ void poll_control_cluster_callback_attr_write(uint16_t attribute_id) {
 void poll_control_cluster_add_to_endpoint(zigbee_poll_control_cluster *cluster,
                                           hal_zigbee_endpoint *endpoint,
                                           bool is_battery_device) {
-    poll_ctrl_instance        = cluster;
-    cluster->endpoint         = endpoint->endpoint;
-    cluster->in_fast_poll     = false;
-    cluster->was_joined       =
+    poll_ctrl_instance    = cluster;
+    cluster->endpoint     = endpoint->endpoint;
+    cluster->in_fast_poll = false;
+    cluster->was_joined   =
         hal_zigbee_get_network_status() == HAL_ZIGBEE_NETWORK_JOINED;
     cluster->cluster_revision = 1;
 
@@ -354,7 +354,7 @@ void poll_control_cluster_on_button_activity(void) {
 // network is too slow for the new join, so start each join with a fast poll.
 static void fast_poll_during_join(zigbee_poll_control_cluster *cluster) {
     hal_zigbee_network_status_t status = hal_zigbee_get_network_status();
-    bool                        joined = status == HAL_ZIGBEE_NETWORK_JOINED;
+    bool joined = status == HAL_ZIGBEE_NETWORK_JOINED;
 
     if (status == HAL_ZIGBEE_NETWORK_JOINING && !cluster->in_fast_poll) {
         enter_fast_poll(cluster, cluster->fast_poll_timeout);
