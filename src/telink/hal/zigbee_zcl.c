@@ -336,6 +336,15 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
     return HAL_ZIGBEE_ERR_SEND_FAILED;
 }
 
+hal_zigbee_status_t hal_zigbee_send_cmd_to_nodes(const hal_zigbee_cmd *cmd,
+                                                 const hal_zigbee_node *nodes,
+                                                 uint8_t nodes_cnt) {
+    (void)cmd;
+    (void)nodes;
+    (void)nodes_cnt;
+    return HAL_ZIGBEE_ERR_SEND_FAILED;
+}
+
 void hal_zigbee_request_pending_data(void) {
 }
 

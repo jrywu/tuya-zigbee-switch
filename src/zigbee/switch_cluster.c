@@ -43,6 +43,7 @@ void switch_cluster_on_button_press(zigbee_switch_cluster *cluster);
 void switch_cluster_on_button_release(zigbee_switch_cluster *cluster);
 void switch_cluster_on_button_long_press(zigbee_switch_cluster *cluster);
 static void switch_cluster_short_press_timeout(void *arg);
+static void group_toggle_prepare(uint8_t endpoint);
 static void switch_cluster_load_double_press_window(
     zigbee_switch_cluster *cluster);
 
@@ -142,6 +143,9 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
     cluster->short_press_task.handler = switch_cluster_short_press_timeout;
     cluster->short_press_task.arg     = cluster;
     hal_tasks_init(&cluster->short_press_task);
+    if (cluster->action == ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP) {
+        group_toggle_prepare(cluster->endpoint);
+    }
 
     SETUP_ATTR(0, ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_TYPE, ZCL_DATA_TYPE_ENUM8,
                ATTR_READONLY, cluster->mode);
@@ -279,135 +283,421 @@ static void send_onoff_cmd_to_bindings(uint8_t endpoint, uint8_t cmd_id) {
     hal_zigbee_send_cmd_to_bindings(&c);
 }
 
-// Group toggle: read the state of all bound devices, then send one common
-// command. If at least one device is on, all go off. If all are off, all go
-// on. Without an answer, a plain Toggle is sent.
+// Group toggle: read the state of all bound lights, then send one common
+// command. If at least one light is on, all go off. If all are off, all go on.
+// Without an answer, a plain Toggle is sent.
 //
-// Routers forward only about 9 group messages in 9 seconds. A group message for
-// each question would halve the number of possible presses. Therefore the
-// switch asks with a group message only to learn the devices (first press, then
-// again after GROUP_TOGGLE_LEARN_INTERVAL_MS). Other presses ask the known
-// devices with unicasts.
+// Group messages can get lost, and routers forward only about 9 of them in 9
+// seconds. Therefore the switch learns the addresses of the lights with one
+// group question in the background. After that it asks each light directly. It
+// sends the command to the group, so that all lights change together, and then
+// again to each light, in case the group message was lost.
 
 // A battery device gets the answers only when it polls its parent. Do not poll
 // much faster: after 3 failed polls in a row the Silabs SDK starts a search for
 // a new parent. The SDK itself repeats a failed poll after 100 ms.
-#define GROUP_TOGGLE_FIRST_POLL_MS        60
 #define GROUP_TOGGLE_POLL_MS              60
-// Time without a new answer after which no more answers are expected
-#define GROUP_TOGGLE_QUIET_MS             100
+#define GROUP_TOGGLE_SLOW_POLL_MS         200
+// Time to wait for the answers before the command is sent
 #define GROUP_TOGGLE_TIMEOUT_MS           500
+// Unknown lights: time without a new answer after which the switch decides
+#define GROUP_TOGGLE_QUIET_MS             200
+// The lights can report the old state for some time after a command (fade).
+// During this time, use the last command instead of a question.
+#define GROUP_TOGGLE_RECENT_MS            1000
+// Delay between the group command and the direct commands
+#define GROUP_TOGGLE_DIRECT_DELAY_MS      80
+#define GROUP_TOGGLE_DIRECT_LEARN_MS      400
+#define GROUP_TOGGLE_LEARN_TIME_MS        2000
 #define GROUP_TOGGLE_LEARN_INTERVAL_MS    (10 * 60 * 1000)
+#define GROUP_TOGGLE_LEARN_DELAY_MS       2000
+#define GROUP_TOGGLE_LEARN_RETRY_MS       5000
+#define GROUP_TOGGLE_LEARN_MAX_TRIES      3
 #define GROUP_TOGGLE_MAX_DEVICES          8
-// Forget a device that did not answer this number of times in a row
+// Forget a light that did not answer this number of direct questions in a row
 #define GROUP_TOGGLE_MAX_MISSES           3
-// Number of buttons with this action that keep their list of devices
+// Forget a light that did not answer this number of group questions in a row.
+// It was probably removed from the group.
+#define GROUP_TOGGLE_MAX_UNSEEN           2
+// Number of buttons with this action that keep their list of lights
 #define GROUP_TOGGLE_MAX_LISTS            4
+#define GROUP_TOGGLE_NO_CMD               0xFF
 
 typedef struct {
-    uint8_t         endpoint;   // 0 = free
+    uint8_t         endpoint;    // 0 = free
     uint8_t         count;
-    bool            incomplete; // More devices than GROUP_TOGGLE_MAX_DEVICES
+    bool            incomplete;  // More lights than GROUP_TOGGLE_MAX_DEVICES
+    bool            learned;     // One group question got all its time
+    bool            learn_again;
+    uint8_t         learn_tries;
+    uint8_t         presses;     // Presses without a command until now
+    uint8_t         recent_cmd;
+    uint32_t        recent_ms;
     uint32_t        learned_ms;
     hal_zigbee_node nodes[GROUP_TOGGLE_MAX_DEVICES];
     uint8_t         misses[GROUP_TOGGLE_MAX_DEVICES];
-} group_toggle_devices;
+    uint8_t         unseen[GROUP_TOGGLE_MAX_DEVICES];
+} group_toggle_list;
 
-static group_toggle_devices group_toggle_lists[GROUP_TOGGLE_MAX_LISTS];
+typedef enum {
+    GROUP_TOGGLE_IDLE = 0,
+    GROUP_TOGGLE_ASK,        // A press waits for the answers
+    GROUP_TOGGLE_LEARN_WAIT, // Learning starts soon
+    GROUP_TOGGLE_LEARN,      // Collect the answers to a group question
+} group_toggle_phase;
+
+static group_toggle_list group_toggle_lists[GROUP_TOGGLE_MAX_LISTS];
 
 static struct {
-    bool                  active;
-    bool                  initialized;
-    bool                  answered;
-    uint8_t               endpoint;
-    uint8_t               expected_mask; // Known devices that must answer
-    uint8_t               answered_mask;
-    uint32_t              started_ms;
-    uint32_t              last_answer_ms;
-    group_toggle_devices *devices;
-    hal_task_t            task;
+    bool               initialized;
+    group_toggle_phase phase;
+    group_toggle_list *list;
+    bool               answered;
+    uint8_t            expected_mask; // Known lights that must answer
+    uint8_t            answered_mask;
+    uint32_t           started_ms;
+    uint32_t           last_answer_ms;
+    hal_task_t         task;
+    // Direct commands that follow the group command
+    group_toggle_list *direct_list; // NULL = nothing to send
+    uint8_t            direct_cmd;
+    hal_task_t         direct_task;
 } group_toggle;
 
-static group_toggle_devices *group_toggle_find_devices(uint8_t endpoint) {
-    group_toggle_devices *devices = NULL;
+static void group_toggle_next(void);
+
+static bool group_toggle_list_is_busy(const group_toggle_list *list) {
+    return list->presses > 0 || list == group_toggle.direct_list ||
+           (list == group_toggle.list &&
+            group_toggle.phase != GROUP_TOGGLE_IDLE);
+}
+
+// Returns NULL if all lists are in use
+static group_toggle_list *group_toggle_get_list(uint8_t endpoint,
+                                                bool replace_other) {
+    group_toggle_list *list = NULL;
 
     for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
         if (group_toggle_lists[i].endpoint == endpoint) {
             return &group_toggle_lists[i];
         }
-        if (devices == NULL && group_toggle_lists[i].endpoint == 0) {
-            devices = &group_toggle_lists[i];
+        if (list == NULL && group_toggle_lists[i].endpoint == 0) {
+            list = &group_toggle_lists[i];
         }
     }
-    if (devices == NULL) {
-        devices = &group_toggle_lists[endpoint % GROUP_TOGGLE_MAX_LISTS];
+    for (int i = 0; list == NULL && replace_other && i < GROUP_TOGGLE_MAX_LISTS;
+         i++) {
+        if (!group_toggle_list_is_busy(&group_toggle_lists[i])) {
+            list = &group_toggle_lists[i];
+        }
     }
-    devices->endpoint   = endpoint;
-    devices->count      = 0;
-    devices->incomplete = false;
-    return devices;
+    if (list != NULL) {
+        list->endpoint    = endpoint;
+        list->count       = 0;
+        list->incomplete  = false;
+        list->learned     = false;
+        list->learn_again = false;
+        list->learn_tries = 0;
+        list->presses     = 0;
+        list->recent_cmd  = GROUP_TOGGLE_NO_CMD;
+    }
+    return list;
 }
 
-// Returns the bit of the device, or 0 if the list is full
-static uint8_t group_toggle_add_device(group_toggle_devices *devices,
+static bool group_toggle_same_node(hal_zigbee_node a, hal_zigbee_node b) {
+    return a.short_addr == b.short_addr && a.endpoint == b.endpoint;
+}
+
+static bool group_toggle_same_lights(const group_toggle_list *a,
+                                     const group_toggle_list *b) {
+    if (a == b) {
+        return true;
+    }
+    if (a->count == 0 || a->count != b->count || a->incomplete ||
+        b->incomplete) {
+        return false;
+    }
+    for (int i = 0; i < a->count; i++) {
+        bool found = false;
+        for (int j = 0; j < b->count && !found; j++) {
+            found = group_toggle_same_node(a->nodes[i], b->nodes[j]);
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns the bit of the light, or 0 if the list is full
+static uint8_t group_toggle_add_device(group_toggle_list *list,
                                        hal_zigbee_node node) {
-    for (int i = 0; i < devices->count; i++) {
-        if (devices->nodes[i].short_addr == node.short_addr &&
-            devices->nodes[i].endpoint == node.endpoint) {
+    for (int i = 0; i < list->count; i++) {
+        if (group_toggle_same_node(list->nodes[i], node)) {
             return 1 << i;
         }
     }
-    if (devices->count >= GROUP_TOGGLE_MAX_DEVICES) {
-        devices->incomplete = true;
+    if (list->count >= GROUP_TOGGLE_MAX_DEVICES) {
+        list->incomplete = true;
         return 0;
     }
-    devices->nodes[devices->count]  = node;
-    devices->misses[devices->count] = 0;
-    return 1 << devices->count++;
+    list->nodes[list->count]  = node;
+    list->misses[list->count] = 0;
+    list->unseen[list->count] = 0;
+    return 1 << list->count++;
 }
 
-static void group_toggle_drop_silent_devices(void) {
-    group_toggle_devices *devices = group_toggle.devices;
+// Count the lights in silent_mask in the given counters (misses or unseen) and
+// remove a light at the limit. Returns true if a light was removed.
+static bool group_toggle_drop_silent(group_toggle_list *list, uint8_t *counters,
+                                     uint8_t silent_mask, uint8_t limit) {
     uint8_t kept = 0;
 
-    for (int i = 0; i < devices->count; i++) {
-        bool missed = (group_toggle.expected_mask & ~group_toggle.answered_mask &
-                       (1 << i)) != 0;
-        uint8_t misses = missed ? devices->misses[i] + 1 : 0;
-        if (misses >= GROUP_TOGGLE_MAX_MISSES) {
+    for (int i = 0; i < list->count; i++) {
+        counters[i] = (silent_mask & (1 << i)) ? counters[i] + 1 : 0;
+        if (counters[i] >= limit) {
             continue;
         }
-        devices->nodes[kept]  = devices->nodes[i];
-        devices->misses[kept] = misses;
+        list->nodes[kept]  = list->nodes[i];
+        list->misses[kept] = list->misses[i];
+        list->unseen[kept] = list->unseen[i];
         kept++;
     }
-    devices->count = kept;
+    bool removed = kept != list->count;
+    list->count = kept;
+    return removed;
 }
 
-static void group_toggle_finish(uint8_t cmd_id) {
-    group_toggle.active = false;
+static void group_toggle_send_direct(void) {
+    group_toggle_list *list = group_toggle.direct_list;
+
+    if (list == NULL) {
+        return;
+    }
+    hal_tasks_unschedule(&group_toggle.direct_task);
+    group_toggle.direct_list = NULL;
+    if (list->count > 0) {
+        hal_zigbee_cmd c = build_onoff_cmd(list->endpoint,
+                                           group_toggle.direct_cmd);
+        hal_zigbee_send_cmd_to_nodes(&c, list->nodes, list->count);
+    }
+}
+
+static void group_toggle_direct_handler(void *arg) {
+    (void)arg;
+    group_toggle_send_direct();
+}
+
+static uint8_t group_toggle_opposite(uint8_t cmd_id) {
+    return cmd_id == ZCL_CMD_ONOFF_ON ? ZCL_CMD_ONOFF_OFF : ZCL_CMD_ONOFF_ON;
+}
+
+// Send the command for all presses that wait. cmd_id is the correct command for
+// one press. A second press in the meantime reverses it, a third one restores
+// it, and so on.
+static void group_toggle_send(group_toggle_list *list, uint8_t cmd_id,
+                              uint32_t direct_delay_ms) {
+    bool even = (list->presses & 1) == 0;
+
+    list->presses = 0;
+    if (cmd_id == ZCL_CMD_ONOFF_TOGGLE) {
+        list->recent_cmd = GROUP_TOGGLE_NO_CMD;
+        group_toggle_send_direct();
+        if (!even) {
+            send_onoff_cmd_to_bindings(list->endpoint, cmd_id);
+        }
+        return;
+    }
+    if (even) {
+        cmd_id = group_toggle_opposite(cmd_id);
+    }
+
+    // Older direct commands to the same lights are not valid any more
+    if (group_toggle.direct_list != NULL &&
+        group_toggle_same_lights(group_toggle.direct_list, list)) {
+        hal_tasks_unschedule(&group_toggle.direct_task);
+        group_toggle.direct_list = NULL;
+    }
+    group_toggle_send_direct();
+
+    send_onoff_cmd_to_bindings(list->endpoint, cmd_id);
+    list->recent_cmd         = cmd_id;
+    list->recent_ms          = hal_millis();
+    group_toggle.direct_list = list;
+    group_toggle.direct_cmd  = cmd_id;
+    hal_tasks_schedule(&group_toggle.direct_task, direct_delay_ms);
+}
+
+// Returns the last command to the same lights if it is recent
+static uint8_t group_toggle_recent_cmd(const group_toggle_list *list) {
+    uint32_t now    = hal_millis();
+    uint32_t age    = GROUP_TOGGLE_RECENT_MS;
+    uint8_t  cmd_id = GROUP_TOGGLE_NO_CMD;
+
+    for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
+        const group_toggle_list *other = &group_toggle_lists[i];
+        if (other->endpoint != 0 && other->recent_cmd != GROUP_TOGGLE_NO_CMD &&
+            now - other->recent_ms < age &&
+            group_toggle_same_lights(other, list)) {
+            age    = now - other->recent_ms;
+            cmd_id = other->recent_cmd;
+        }
+    }
+    return cmd_id;
+}
+
+// A hold changes the lights in another way: do not use the last command
+static void group_toggle_forget_recent(void) {
+    group_toggle_send_direct();
+    for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
+        group_toggle_lists[i].recent_cmd = GROUP_TOGGLE_NO_CMD;
+    }
+}
+
+static void group_toggle_begin(group_toggle_phase phase, group_toggle_list *list,
+                               uint8_t expected_mask) {
+    group_toggle.phase         = phase;
+    group_toggle.list          = list;
+    group_toggle.answered      = false;
+    group_toggle.expected_mask = expected_mask;
+    group_toggle.answered_mask = 0;
+    group_toggle.started_ms    = hal_millis();
+    hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_POLL_MS);
+}
+
+// Returns false if the press is already complete
+static bool group_toggle_start_press(group_toggle_list *list) {
+    uint8_t recent_cmd = group_toggle_recent_cmd(list);
+
+    if (recent_cmd != GROUP_TOGGLE_NO_CMD) {
+        group_toggle_send(list, group_toggle_opposite(recent_cmd),
+                          GROUP_TOGGLE_DIRECT_DELAY_MS);
+        return false;
+    }
+
+    bool                direct        = list->learned && !list->incomplete && list->count > 0;
+    uint8_t             expected_mask = 0;
+    hal_zigbee_status_t status;
+    if (direct) {
+        expected_mask = (uint8_t)((1u << list->count) - 1);
+        status        = hal_zigbee_read_attr_from_nodes(
+            list->endpoint, ZCL_CLUSTER_ON_OFF, ZCL_ATTR_ONOFF, list->nodes,
+            list->count);
+    } else {
+        status = hal_zigbee_read_attr_from_bindings(
+            list->endpoint, ZCL_CLUSTER_ON_OFF, ZCL_ATTR_ONOFF);
+    }
+    if (status != HAL_ZIGBEE_OK) {
+        group_toggle_send(list, ZCL_CMD_ONOFF_TOGGLE, 0);
+        return false;
+    }
+    group_toggle_begin(GROUP_TOGGLE_ASK, list, expected_mask);
+    return true;
+}
+
+static void group_toggle_schedule_learning(void) {
+    uint32_t now = hal_millis();
+
+    for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
+        group_toggle_list *list = &group_toggle_lists[i];
+        if (list->endpoint == 0 || list->incomplete ||
+            list->learn_tries >= GROUP_TOGGLE_LEARN_MAX_TRIES) {
+            continue;
+        }
+        if (!list->learned || list->learn_again ||
+            now - list->learned_ms >= GROUP_TOGGLE_LEARN_INTERVAL_MS) {
+            group_toggle.phase = GROUP_TOGGLE_LEARN_WAIT;
+            group_toggle.list  = list;
+            hal_tasks_schedule(&group_toggle.task,
+                               list->learn_tries == 0
+                                 ? GROUP_TOGGLE_LEARN_DELAY_MS
+                                 : GROUP_TOGGLE_LEARN_RETRY_MS);
+            return;
+        }
+    }
+}
+
+// Handle the presses that wait. After that, learn in the background.
+static void group_toggle_next(void) {
     hal_tasks_unschedule(&group_toggle.task);
-    send_onoff_cmd_to_bindings(group_toggle.endpoint, cmd_id);
+    group_toggle.phase = GROUP_TOGGLE_IDLE;
+    for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
+        if (group_toggle_lists[i].presses > 0 &&
+            group_toggle_start_press(&group_toggle_lists[i])) {
+            return;
+        }
+    }
+    group_toggle_schedule_learning();
 }
 
-// An answer with state On ends the request at once. Therefore all answers up
+static void group_toggle_finish_ask(uint8_t cmd_id) {
+    group_toggle_list *list = group_toggle.list;
+    bool group_question     = group_toggle.expected_mask == 0;
+
+    group_toggle.phase = GROUP_TOGGLE_IDLE;
+    group_toggle_send(list, cmd_id, group_question ? GROUP_TOGGLE_DIRECT_LEARN_MS
+                                                   : GROUP_TOGGLE_DIRECT_DELAY_MS);
+    if (group_question && !list->incomplete) {
+        // More lights can still answer. Collect these answers too.
+        group_toggle.phase = GROUP_TOGGLE_LEARN;
+        hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_POLL_MS);
+        for (int i = 0; i < GROUP_TOGGLE_MAX_LISTS; i++) {
+            if (group_toggle_lists[i].presses > 0) {
+                group_toggle_next();
+                return;
+            }
+        }
+        return;
+    }
+    group_toggle_next();
+}
+
+// An answer with state On ends the question at once. Therefore all answers up
 // to now were Off, or there was no answer.
 static void group_toggle_finish_without_on(void) {
-    if (group_toggle.answered) {
-        group_toggle_drop_silent_devices();
-        group_toggle_finish(ZCL_CMD_ONOFF_ON);
-    } else {
-        // Learn the devices again at the next press
-        group_toggle.devices->count = 0;
-        group_toggle_finish(ZCL_CMD_ONOFF_TOGGLE);
+    group_toggle_list *list = group_toggle.list;
+
+    if (!group_toggle.answered) {
+        list->count   = 0;
+        list->learned = false;
+        group_toggle_finish_ask(ZCL_CMD_ONOFF_TOGGLE);
+        return;
     }
+    if (group_toggle.expected_mask != 0 &&
+        group_toggle_drop_silent(list, list->misses,
+                                 group_toggle.expected_mask &
+                                 ~group_toggle.answered_mask,
+                                 GROUP_TOGGLE_MAX_MISSES)) {
+        list->learn_again = true;
+    }
+    group_toggle_finish_ask(ZCL_CMD_ONOFF_ON);
+}
+
+static void group_toggle_finish_learning(void) {
+    group_toggle_list *list = group_toggle.list;
+
+    if (group_toggle.answered) {
+        uint8_t known_mask = (uint8_t)((1u << list->count) - 1);
+        group_toggle_drop_silent(list, list->unseen,
+                                 known_mask & ~group_toggle.answered_mask,
+                                 GROUP_TOGGLE_MAX_UNSEEN);
+        list->learned     = true;
+        list->learn_again = false;
+        list->learned_ms  = hal_millis();
+        list->learn_tries = 0;
+    } else {
+        list->learn_tries++;
+    }
+    group_toggle_next();
 }
 
 static void group_toggle_on_answer(uint8_t endpoint, uint16_t cluster_id,
                                    hal_zigbee_node source,
                                    const uint8_t *payload,
                                    uint16_t payload_len) {
-    if (group_toggle.devices == NULL || endpoint != group_toggle.endpoint ||
+    if ((group_toggle.phase != GROUP_TOGGLE_ASK &&
+         group_toggle.phase != GROUP_TOGGLE_LEARN) ||
+        endpoint != group_toggle.list->endpoint ||
         cluster_id != ZCL_CLUSTER_ON_OFF) {
         return;
     }
@@ -422,21 +712,19 @@ static void group_toggle_on_answer(uint8_t endpoint, uint16_t cluster_id,
         return;
     }
 
-    // Also learn from answers that arrive after the command was sent
-    uint8_t device_bit = group_toggle_add_device(group_toggle.devices, source);
-    if (!group_toggle.active) {
+    group_toggle.answered       = true;
+    group_toggle.answered_mask |=
+        group_toggle_add_device(group_toggle.list, source);
+    group_toggle.last_answer_ms = hal_millis();
+    if (group_toggle.phase == GROUP_TOGGLE_LEARN) {
         return;
     }
     if (payload[4] == 1) {
-        group_toggle_finish(ZCL_CMD_ONOFF_OFF);
+        group_toggle_finish_ask(ZCL_CMD_ONOFF_OFF);
         return;
     }
-    group_toggle.answered       = true;
-    group_toggle.answered_mask |= device_bit;
-    group_toggle.last_answer_ms = hal_millis();
-
-    // All known devices are off: no need to wait
-    if (group_toggle.expected_mask != 0 && !group_toggle.devices->incomplete &&
+    // All known lights are off: no need to wait
+    if (group_toggle.expected_mask != 0 &&
         (group_toggle.expected_mask & ~group_toggle.answered_mask) == 0) {
         group_toggle_finish_without_on();
     }
@@ -444,66 +732,90 @@ static void group_toggle_on_answer(uint8_t endpoint, uint16_t cluster_id,
 
 static void group_toggle_handler(void *arg) {
     (void)arg;
-    if (!group_toggle.active) {
+    uint32_t now     = hal_millis();
+    uint32_t elapsed = now - group_toggle.started_ms;
+
+    switch (group_toggle.phase) {
+    case GROUP_TOGGLE_ASK:
+        if (elapsed >= GROUP_TOGGLE_TIMEOUT_MS ||
+            (group_toggle.expected_mask == 0 && group_toggle.answered &&
+             now - group_toggle.last_answer_ms >= GROUP_TOGGLE_QUIET_MS)) {
+            group_toggle_finish_without_on();
+            return;
+        }
+        break;
+
+    case GROUP_TOGGLE_LEARN_WAIT:
+        if (hal_zigbee_read_attr_from_bindings(
+                group_toggle.list->endpoint, ZCL_CLUSTER_ON_OFF,
+                ZCL_ATTR_ONOFF) != HAL_ZIGBEE_OK) {
+            group_toggle.list->learn_tries++;
+            group_toggle_next();
+            return;
+        }
+        group_toggle_begin(GROUP_TOGGLE_LEARN, group_toggle.list, 0);
+        return;
+
+    case GROUP_TOGGLE_LEARN:
+        if (elapsed >= GROUP_TOGGLE_LEARN_TIME_MS) {
+            group_toggle_finish_learning();
+            return;
+        }
+        break;
+
+    default:
         return;
     }
 
-    uint32_t now = hal_millis();
-    if (now - group_toggle.started_ms >= GROUP_TOGGLE_TIMEOUT_MS ||
-        (group_toggle.answered &&
-         now - group_toggle.last_answer_ms >= GROUP_TOGGLE_QUIET_MS)) {
-        group_toggle_finish_without_on();
-        return;
-    }
     hal_zigbee_request_pending_data();
-    hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_POLL_MS);
+    hal_tasks_schedule(&group_toggle.task, elapsed < GROUP_TOGGLE_TIMEOUT_MS
+                                             ? GROUP_TOGGLE_POLL_MS
+                                             : GROUP_TOGGLE_SLOW_POLL_MS);
 }
 
-static hal_zigbee_status_t group_toggle_ask(uint8_t endpoint,
-                                            group_toggle_devices *devices) {
-    uint32_t now = hal_millis();
-
-    if (devices->count > 0 && !devices->incomplete &&
-        now - devices->learned_ms < GROUP_TOGGLE_LEARN_INTERVAL_MS) {
-        return hal_zigbee_read_attr_from_nodes(endpoint, ZCL_CLUSTER_ON_OFF,
-                                               ZCL_ATTR_ONOFF, devices->nodes,
-                                               devices->count);
-    }
-    devices->learned_ms = now;
-    return hal_zigbee_read_attr_from_bindings(endpoint, ZCL_CLUSTER_ON_OFF,
-                                              ZCL_ATTR_ONOFF);
-}
-
-static void group_toggle_start(uint8_t endpoint) {
+static void group_toggle_init(void) {
     if (!group_toggle.initialized) {
         group_toggle.task.handler = group_toggle_handler;
         group_toggle.task.arg     = NULL;
         hal_tasks_init(&group_toggle.task);
+        group_toggle.direct_task.handler = group_toggle_direct_handler;
+        group_toggle.direct_task.arg     = NULL;
+        hal_tasks_init(&group_toggle.direct_task);
         hal_zigbee_register_on_read_attr_rsp_callback(group_toggle_on_answer);
         group_toggle.initialized = true;
     }
+}
 
-    // Do not lose a press that is still waiting for answers
-    if (group_toggle.active) {
-        group_toggle_finish_without_on();
-    }
+static void group_toggle_press(uint8_t endpoint) {
+    group_toggle_init();
 
-    group_toggle_devices *devices = group_toggle_find_devices(endpoint);
-
-    if (group_toggle_ask(endpoint, devices) != HAL_ZIGBEE_OK) {
-        devices->count = 0;
+    group_toggle_list *list = group_toggle_get_list(endpoint, true);
+    if (list == NULL) {
         send_onoff_cmd_to_bindings(endpoint, ZCL_CMD_ONOFF_TOGGLE);
         return;
     }
+    list->presses++;
+    list->learn_tries = 0;
+    // A press during a question is included when the question ends
+    if (group_toggle.phase != GROUP_TOGGLE_ASK) {
+        group_toggle_next();
+    }
+}
 
-    group_toggle.active        = true;
-    group_toggle.answered      = false;
-    group_toggle.endpoint      = endpoint;
-    group_toggle.devices       = devices;
-    group_toggle.expected_mask = (uint8_t)((1u << devices->count) - 1);
-    group_toggle.answered_mask = 0;
-    group_toggle.started_ms    = hal_millis();
-    hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_FIRST_POLL_MS);
+// Learn the lights before the first press: after a start and after the user
+// selects this action
+static void group_toggle_prepare(uint8_t endpoint) {
+    group_toggle_init();
+
+    group_toggle_list *list = group_toggle_get_list(endpoint, false);
+    if (list == NULL) {
+        return;
+    }
+    list->learn_again = true;
+    list->learn_tries = 0;
+    if (group_toggle.phase == GROUP_TOGGLE_IDLE) {
+        group_toggle_schedule_learning();
+    }
 }
 
 void send_onoff_action_to_bindings(uint8_t endpoint, uint8_t action,
@@ -543,7 +855,7 @@ void send_onoff_action_to_bindings(uint8_t endpoint, uint8_t action,
         break;
 
     case ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP:
-        group_toggle_start(endpoint);
+        group_toggle_press(endpoint);
         return;
 
     default:
@@ -605,6 +917,8 @@ void switch_cluster_level_control(zigbee_switch_cluster *cluster,
     if (hal_zigbee_get_network_status() != HAL_ZIGBEE_NETWORK_JOINED) {
         return;
     }
+
+    group_toggle_forget_recent();
 
     hal_zigbee_cmd c = build_level_move_cmd(cluster->endpoint,
                                             ZCL_CMD_LEVEL_MOVE_WITH_ON_OFF,
@@ -821,6 +1135,10 @@ void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
                       sizeof(cluster->double_press_window_ms),
                       (uint8_t *)&cluster->double_press_window_ms);
         return;
+    }
+    if (attribute_id == ZCL_ATTR_ONOFF_CONFIGURATION_SWITCH_ACTIONS &&
+        cluster->action == ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP) {
+        group_toggle_prepare(cluster->endpoint);
     }
     switch_cluster_store_attrs_to_nv(cluster);
 }

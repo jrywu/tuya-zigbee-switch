@@ -512,28 +512,21 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
     return status;
 }
 
-hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
-    uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
-    const hal_zigbee_node *nodes, uint8_t nodes_cnt) {
-    if (sl_zigbee_af_network_state() != SL_ZIGBEE_JOINED_NETWORK)
-        return HAL_ZIGBEE_ERR_NOT_JOINED;
+static hal_zigbee_status_t send_cmd_to_nodes(const hal_zigbee_cmd *cmd,
+                                             const hal_zigbee_node *nodes,
+                                             uint8_t nodes_cnt,
+                                             uint8_t *first_sequence) {
+    uint8_t sent = 0;
 
-    hal_zigbee_cmd cmd  = build_read_attr_cmd(endpoint, cluster_id, attribute_id);
-    uint8_t        sent = 0;
-
-    read_attr_cluster_id      = cluster_id;
-    read_attr_sequences_count = 0;
-
-    // The answer confirms the delivery. Without APS retries, the parent does
-    // not have to store an extra APS acknowledgement for each request.
+    // Without APS retries, the parent does not have to store an extra APS
+    // acknowledgement for each message.
     sl_zigbee_af_set_retry_override(SL_ZIGBEE_AF_RETRY_OVERRIDE_UNSET);
     for (uint8_t i = 0; i < nodes_cnt; i++) {
-        fill_cmd(&cmd);
-        sl_zigbee_af_set_command_endpoints(endpoint, nodes[i].endpoint);
+        fill_cmd(cmd);
+        sl_zigbee_af_set_command_endpoints(cmd->endpoint, nodes[i].endpoint);
         if (i == 0) {
-            read_attr_first_sequence = sl_zigbee_af_get_last_sequence_number();
+            *first_sequence = sl_zigbee_af_get_last_sequence_number();
         }
-        read_attr_sequences_count++;
         if (sl_zigbee_af_send_command_unicast(SL_ZIGBEE_OUTGOING_DIRECT,
                                               nodes[i].short_addr) ==
             SL_STATUS_OK) {
@@ -543,6 +536,34 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
     sl_zigbee_af_set_retry_override(SL_ZIGBEE_AF_RETRY_OVERRIDE_NONE);
 
     return sent > 0 ? HAL_ZIGBEE_OK : HAL_ZIGBEE_ERR_SEND_FAILED;
+}
+
+hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
+    uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
+    const hal_zigbee_node *nodes, uint8_t nodes_cnt) {
+    if (sl_zigbee_af_network_state() != SL_ZIGBEE_JOINED_NETWORK)
+        return HAL_ZIGBEE_ERR_NOT_JOINED;
+
+    hal_zigbee_cmd cmd = build_read_attr_cmd(endpoint, cluster_id, attribute_id);
+
+    // Each unicast has its own sequence number
+    read_attr_cluster_id      = cluster_id;
+    read_attr_sequences_count = nodes_cnt;
+    return send_cmd_to_nodes(&cmd, nodes, nodes_cnt, &read_attr_first_sequence);
+}
+
+hal_zigbee_status_t hal_zigbee_send_cmd_to_nodes(const hal_zigbee_cmd *cmd,
+                                                 const hal_zigbee_node *nodes,
+                                                 uint8_t nodes_cnt) {
+    uint8_t first_sequence;
+
+    if (!cmd || !nodes)
+        return HAL_ZIGBEE_ERR_BAD_ARG;
+
+    if (sl_zigbee_af_network_state() != SL_ZIGBEE_JOINED_NETWORK)
+        return HAL_ZIGBEE_ERR_NOT_JOINED;
+
+    return send_cmd_to_nodes(cmd, nodes, nodes_cnt, &first_sequence);
 }
 
 hal_zigbee_status_t

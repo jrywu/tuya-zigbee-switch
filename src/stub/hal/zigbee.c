@@ -248,6 +248,20 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
     return HAL_ZIGBEE_OK;
 }
 
+hal_zigbee_status_t hal_zigbee_send_cmd_to_nodes(const hal_zigbee_cmd *cmd,
+                                                 const hal_zigbee_node *nodes,
+                                                 uint8_t nodes_cnt) {
+    if (network_status != HAL_ZIGBEE_NETWORK_JOINED) {
+        return HAL_ZIGBEE_ERR_NOT_JOINED;
+    }
+    for (int i = 0; i < nodes_cnt; i++) {
+        io_evt("zcl_cmd_unicast ep=%u cluster=0x%04X cmd=0x%02X addr=0x%04X "
+               "dst_ep=%u", cmd->endpoint, cmd->cluster_id, cmd->command_id,
+               nodes[i].short_addr, nodes[i].endpoint);
+    }
+    return HAL_ZIGBEE_OK;
+}
+
 void hal_zigbee_request_pending_data(void) {
     io_evt("zcl_request_pending_data");
 }

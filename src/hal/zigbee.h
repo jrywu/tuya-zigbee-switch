@@ -211,6 +211,18 @@ hal_zigbee_status_t hal_zigbee_read_attr_from_nodes(
     uint8_t endpoint, uint16_t cluster_id, uint16_t attribute_id,
     const hal_zigbee_node *nodes, uint8_t nodes_cnt);
 
+/**
+ * Send a command to the given devices, one unicast for each device. There is no
+ * check that the devices got the command.
+ * @param cmd Command structure to send
+ * @param nodes Devices that get the command
+ * @param nodes_cnt Number of devices
+ * @return HAL_ZIGBEE_OK if at least one command was sent, error code otherwise
+ */
+hal_zigbee_status_t hal_zigbee_send_cmd_to_nodes(const hal_zigbee_cmd *cmd,
+                                                 const hal_zigbee_node *nodes,
+                                                 uint8_t nodes_cnt);
+
 /** Ask the parent for pending messages now instead of at the next poll.
  *
  * No-op for routers.
