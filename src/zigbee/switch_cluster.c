@@ -1,4 +1,4 @@
-#include "switch_cluster.h"
+﻿#include "switch_cluster.h"
 #include "base_components/relay.h"
 #include "cluster_common.h"
 #include "consts.h"
@@ -8,6 +8,7 @@
 #include "hal/printf_selector.h"
 #include "hal/system.h"
 #include "hal/tasks.h"
+#include "hal/timer.h"
 #include "relay_cluster.h"
 #include "zigbee_commands.h"
 
@@ -215,6 +216,9 @@ void switch_cluster_relay_action_on(zigbee_switch_cluster *cluster) {
     case ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_SMART_OPPOSITE:
         relay_cluster_toggle(relay_cluster);
         break;
+    case ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP:
+        relay_cluster_toggle(relay_cluster);
+        break;
     }
 }
 
@@ -242,7 +246,121 @@ void switch_cluster_relay_action_off(zigbee_switch_cluster *cluster) {
     case ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_SMART_OPPOSITE:
         relay_cluster_toggle(relay_cluster);
         break;
+    case ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP:
+        relay_cluster_toggle(relay_cluster);
+        break;
     }
+}
+
+static void send_onoff_cmd_to_bindings(uint8_t endpoint, uint8_t cmd_id) {
+    hal_zigbee_cmd c = build_onoff_cmd(endpoint, cmd_id);
+
+    hal_zigbee_send_cmd_to_bindings(&c);
+}
+
+// Group toggle: read the state of all bound devices, then send one common
+// command. If at least one device is on, all go off. If all are off, all go
+// on. Without an answer, a plain Toggle is sent.
+
+// A battery device gets the answers only when it polls its parent. Do not poll
+// much faster: after 3 failed polls in a row the Silabs SDK starts a search for
+// a new parent. The SDK itself repeats a failed poll after 100 ms.
+#define GROUP_TOGGLE_FIRST_POLL_MS    80
+#define GROUP_TOGGLE_POLL_MS          60
+// Time without a new answer after which no more answers are expected
+#define GROUP_TOGGLE_QUIET_MS         100
+#define GROUP_TOGGLE_TIMEOUT_MS       500
+
+static struct {
+    bool       active;
+    bool       initialized;
+    bool       answered;
+    uint8_t    endpoint;
+    uint32_t   started_ms;
+    uint32_t   last_answer_ms;
+    hal_task_t task;
+} group_toggle;
+
+static void group_toggle_finish(uint8_t cmd_id) {
+    group_toggle.active = false;
+    hal_tasks_unschedule(&group_toggle.task);
+    send_onoff_cmd_to_bindings(group_toggle.endpoint, cmd_id);
+}
+
+// An answer with state On ends the request at once. Therefore all answers up
+// to now were Off, or there was no answer.
+static void group_toggle_finish_without_on(void) {
+    group_toggle_finish(group_toggle.answered ? ZCL_CMD_ONOFF_ON
+                                              : ZCL_CMD_ONOFF_TOGGLE);
+}
+
+static void group_toggle_on_answer(uint8_t endpoint, uint16_t cluster_id,
+                                   const uint8_t *payload,
+                                   uint16_t payload_len) {
+    // Record: attribute ID (2 bytes), status, data type, value
+    if (!group_toggle.active || endpoint != group_toggle.endpoint ||
+        cluster_id != ZCL_CLUSTER_ON_OFF) {
+        return;
+    }
+    // More answers can wait at the parent, which gives one message per poll.
+    hal_zigbee_request_pending_data();
+
+    // The coordinator can be bound too. It answers with an error status.
+    if (payload_len < 5 || payload[0] != (ZCL_ATTR_ONOFF & 0xFF) ||
+        payload[1] != (ZCL_ATTR_ONOFF >> 8) || payload[2] != 0 ||
+        payload[3] != ZCL_DATA_TYPE_BOOLEAN) {
+        return;
+    }
+    if (payload[4] == 1) {
+        group_toggle_finish(ZCL_CMD_ONOFF_OFF);
+        return;
+    }
+    group_toggle.answered       = true;
+    group_toggle.last_answer_ms = hal_millis();
+}
+
+static void group_toggle_handler(void *arg) {
+    (void)arg;
+    if (!group_toggle.active) {
+        return;
+    }
+
+    uint32_t now = hal_millis();
+    if (now - group_toggle.started_ms >= GROUP_TOGGLE_TIMEOUT_MS ||
+        (group_toggle.answered &&
+         now - group_toggle.last_answer_ms >= GROUP_TOGGLE_QUIET_MS)) {
+        group_toggle_finish_without_on();
+        return;
+    }
+    hal_zigbee_request_pending_data();
+    hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_POLL_MS);
+}
+
+static void group_toggle_start(uint8_t endpoint) {
+    if (!group_toggle.initialized) {
+        group_toggle.task.handler = group_toggle_handler;
+        group_toggle.task.arg     = NULL;
+        hal_tasks_init(&group_toggle.task);
+        hal_zigbee_register_on_read_attr_rsp_callback(group_toggle_on_answer);
+        group_toggle.initialized = true;
+    }
+
+    // Do not lose a press that is still waiting for answers
+    if (group_toggle.active) {
+        group_toggle_finish_without_on();
+    }
+
+    if (hal_zigbee_read_attr_from_bindings(endpoint, ZCL_CLUSTER_ON_OFF,
+                                           ZCL_ATTR_ONOFF) != HAL_ZIGBEE_OK) {
+        send_onoff_cmd_to_bindings(endpoint, ZCL_CMD_ONOFF_TOGGLE);
+        return;
+    }
+
+    group_toggle.active     = true;
+    group_toggle.answered   = false;
+    group_toggle.endpoint   = endpoint;
+    group_toggle.started_ms = hal_millis();
+    hal_tasks_schedule(&group_toggle.task, GROUP_TOGGLE_FIRST_POLL_MS);
 }
 
 void send_onoff_action_to_bindings(uint8_t endpoint, uint8_t action,
@@ -281,12 +399,15 @@ void send_onoff_action_to_bindings(uint8_t endpoint, uint8_t action,
         }
         break;
 
+    case ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP:
+        group_toggle_start(endpoint);
+        return;
+
     default:
         return;
     }
 
-    hal_zigbee_cmd c = build_onoff_cmd(endpoint, cmd_id);
-    hal_zigbee_send_cmd_to_bindings(&c);
+    send_onoff_cmd_to_bindings(endpoint, cmd_id);
 }
 
 // Send OnOff command to binded device based on ON position (position 1 in

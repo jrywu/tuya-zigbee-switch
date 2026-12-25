@@ -1,4 +1,4 @@
-#include "hal/zigbee.h"
+﻿#include "hal/zigbee.h"
 #include "stub/machine_io.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -29,8 +29,9 @@ static hal_zigbee_endpoint *endpoints             = NULL;
 static uint8_t endpoints_count                    = 0;
 static hal_zigbee_network_status_t network_status =
     HAL_ZIGBEE_NETWORK_NOT_JOINED;
-static hal_attribute_change_callback_t attr_change_callback  = NULL;
-static hal_zcl_activity_callback_t     zcl_activity_callback = NULL;
+static hal_attribute_change_callback_t attr_change_callback   = NULL;
+static hal_zcl_activity_callback_t     zcl_activity_callback  = NULL;
+static hal_read_attr_rsp_callback_t    read_attr_rsp_callback = NULL;
 static uint32_t poll_rate_ms = 0;
 
 static stub_binding_t bindings[MAX_BINDINGS];
@@ -214,6 +215,35 @@ hal_zigbee_send_report_attr(uint8_t endpoint, uint16_t cluster_id,
            endpoint, cluster_id, attr_id, zcl_type_id, value_len);
 
     return HAL_ZIGBEE_OK;
+}
+
+void hal_zigbee_register_on_read_attr_rsp_callback(
+    hal_read_attr_rsp_callback_t callback) {
+    read_attr_rsp_callback = callback;
+}
+
+hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
+                                                       uint16_t cluster_id,
+                                                       uint16_t attribute_id) {
+    if (network_status != HAL_ZIGBEE_NETWORK_JOINED) {
+        io_log("ZIGBEE", "Cannot read attribute - not joined to network");
+        return HAL_ZIGBEE_ERR_NOT_JOINED;
+    }
+    io_evt("zcl_read_send ep=%u cluster=0x%04X attr=0x%04X", endpoint,
+           cluster_id, attribute_id);
+    return HAL_ZIGBEE_OK;
+}
+
+void hal_zigbee_request_pending_data(void) {
+    io_evt("zcl_request_pending_data");
+}
+
+void stub_zigbee_simulate_read_attr_rsp(uint8_t endpoint, uint16_t cluster_id,
+                                        const uint8_t *payload,
+                                        uint16_t payload_len) {
+    if (read_attr_rsp_callback != NULL) {
+        read_attr_rsp_callback(endpoint, cluster_id, payload, payload_len);
+    }
 }
 
 hal_zigbee_status_t hal_zigbee_send_announce(void) {

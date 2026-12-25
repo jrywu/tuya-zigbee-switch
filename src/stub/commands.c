@@ -1,4 +1,4 @@
-#include "commands.h"
+﻿#include "commands.h"
 #include "machine_io.h"
 
 #include "hal/timer.h"
@@ -319,6 +319,34 @@ static int cmd_zcl_cmd_no_activity(int argc, char **argv) {
     return cmd_zcl_cmd_impl(argc, argv, false);
 }
 
+static int cmd_zcl_read_rsp(int argc, char **argv) {
+    uint8_t  ep;
+    uint16_t cluster;
+    uint8_t  payload[64];
+    int      payload_len = 0;
+
+    if (argc < 3 || argc - 3 > (int)sizeof(payload) ||
+        parse_u8_dec(argv[1], &ep) || parse_u16_hex(argv[2], &cluster)) {
+        fprintf(stderr, "Usage: zcl_read_rsp <ep:dec> <cluster:hex> "
+                "[payload:hex_bytes...]\n");
+        io_res_err("usage");
+        return -1;
+    }
+
+    for (int i = 3; i < argc; i++) {
+        uint16_t byte_val;
+        if (parse_u16_hex(argv[i], &byte_val) || byte_val > 0xFF) {
+            io_res_err("bad_payload_byte=%s", argv[i]);
+            return -1;
+        }
+        payload[payload_len++] = (uint8_t)byte_val;
+    }
+
+    stub_zigbee_simulate_read_attr_rsp(ep, cluster, payload, payload_len);
+    io_res_ok(NULL);
+    return 0;
+}
+
 static int cmd_freeze_time(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "Usage: freeze_time <0|1>\n");
@@ -391,6 +419,7 @@ static const SimpleReplCommand kCmds[] = {
     { "zcl_list_attrs",      cmd_zcl_list_attrs      },
     { "zcl_cmd",             cmd_zcl_cmd             },
     { "zcl_cmd_no_activity", cmd_zcl_cmd_no_activity },
+    { "zcl_read_rsp",        cmd_zcl_read_rsp        },
     { "freeze_time",         cmd_freeze_time         },
     { "step_time",           cmd_step_time           },
     { "set_battery_voltage", cmd_set_battery_voltage },

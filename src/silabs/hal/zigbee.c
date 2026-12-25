@@ -74,8 +74,32 @@ static uint32_t on_command_callback(sl_service_opcode_t opcode,
     return status;
 }
 
+static hal_read_attr_rsp_callback_t read_attr_rsp_callback = NULL;
+static uint16_t read_attr_cluster_id = 0;
+static uint8_t  read_attr_sequence   = 0;
+
+// Returns true for an answer to hal_zigbee_read_attr_from_bindings. A late
+// answer to an older request is dropped, because its value can be outdated.
+static bool handle_read_attr_rsp(const sl_zigbee_af_cluster_command_t *cmd) {
+    if (read_attr_rsp_callback == NULL || cmd->clusterSpecific ||
+        cmd->commandId != ZCL_READ_ATTRIBUTES_RESPONSE_COMMAND_ID ||
+        cmd->apsFrame->clusterId != read_attr_cluster_id) {
+        return false;
+    }
+    if (cmd->seqNum == read_attr_sequence &&
+        cmd->bufLen > cmd->payloadStartIndex) {
+        read_attr_rsp_callback(cmd->apsFrame->destinationEndpoint,
+                               cmd->apsFrame->clusterId,
+                               cmd->buffer + cmd->payloadStartIndex,
+                               cmd->bufLen - cmd->payloadStartIndex);
+    }
+    return true;
+}
+
 bool sl_zigbee_af_pre_command_received_cb(sl_zigbee_af_cluster_command_t *cmd) {
-    (void)cmd;
+    if (handle_read_attr_rsp(cmd)) {
+        return true;
+    }
     notify_zcl_activity();
     return false;
 }
@@ -438,6 +462,39 @@ hal_zigbee_status_t hal_zigbee_send_cmd_to_bindings(const hal_zigbee_cmd *cmd) {
            ? HAL_ZIGBEE_OK : HAL_ZIGBEE_ERR_SEND_FAILED;
 }
 
+void hal_zigbee_register_on_read_attr_rsp_callback(
+    hal_read_attr_rsp_callback_t callback) {
+    read_attr_rsp_callback = callback;
+}
+
+hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
+                                                       uint16_t cluster_id,
+                                                       uint16_t attribute_id) {
+    uint8_t payload[2] = { (uint8_t)(attribute_id & 0xFF),
+                           (uint8_t)(attribute_id >> 8) };
+
+    hal_zigbee_cmd cmd = {
+        .endpoint            = endpoint,
+        .cluster_id          = cluster_id,
+        .command_id          = ZCL_READ_ATTRIBUTES_COMMAND_ID,
+        .cluster_specific    =                               0,
+        .direction           = HAL_ZIGBEE_DIR_CLIENT_TO_SERVER,
+        .disable_default_rsp =                               1,
+        .manufacturer_code   =                               0,
+        .payload             = payload,
+        .payload_len         = sizeof(payload),
+    };
+
+    hal_zigbee_status_t status = hal_zigbee_send_cmd_to_bindings(&cmd);
+
+    if (status == HAL_ZIGBEE_OK) {
+        // One sequence number is used for all bindings of the request.
+        read_attr_cluster_id = cluster_id;
+        read_attr_sequence   = sl_zigbee_af_get_last_sequence_number();
+    }
+    return status;
+}
+
 hal_zigbee_status_t
 hal_zigbee_send_report_attr(uint8_t endpoint, uint16_t cluster_id,
                             uint16_t attr_id, uint8_t zcl_type_id,
@@ -494,6 +551,12 @@ void hal_zigbee_set_poll_rate_ms(uint32_t poll_rate_ms) {
     // Only set the long poll interval, keep short poll managed by
     // SDK itself for Silabs
     sl_zigbee_af_set_long_poll_interval_ms_cb(poll_rate_ms);
+}
+
+void hal_zigbee_request_pending_data(void) {
+    if (hal_zigbee_poll_rate_supported()) {
+        sl_zigbee_poll_for_data();
+    }
 }
 
 uint32_t hal_zigbee_get_poll_rate_ms(void) {

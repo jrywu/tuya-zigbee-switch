@@ -30,6 +30,7 @@ class SwitchActions(t.enum8):
     ToggleSimple = 0x02
     ToggleSmartSync = 0x03
     ToggleSmartOpposite = 0x04
+    ToggleGroup = 0x05
 
 
 class SwitchType(t.enum8):

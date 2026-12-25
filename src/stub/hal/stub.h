@@ -1,4 +1,4 @@
-#ifndef _HAL_STUB_H_
+﻿#ifndef _HAL_STUB_H_
 #define _HAL_STUB_H_
 
 #include "hal/gpio.h"
@@ -37,6 +37,9 @@ stub_zigbee_simulate_command_without_activity(uint8_t endpoint,
                                               uint16_t payload_len);
 void stub_simulate_zigbee_attribute_write(uint8_t endpoint, uint16_t cluster_id,
                                           uint16_t attribute_id);
+void stub_zigbee_simulate_read_attr_rsp(uint8_t endpoint, uint16_t cluster_id,
+                                        const uint8_t *payload,
+                                        uint16_t payload_len);
 
 // ADC stub functions
 void stub_set_adc_voltage_mv(uint16_t voltage_mv);

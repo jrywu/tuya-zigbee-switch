@@ -1,4 +1,4 @@
-#ifndef _HAL_ZIGBEE_H_
+﻿#ifndef _HAL_ZIGBEE_H_
 #define _HAL_ZIGBEE_H_
 
 #include <stdbool.h>
@@ -155,6 +155,44 @@ typedef enum {
  * @return HAL_ZIGBEE_OK on success, error code otherwise
  */
 hal_zigbee_status_t hal_zigbee_send_cmd_to_bindings(const hal_zigbee_cmd *cmd);
+
+/**
+ * Function called when a bound device answers hal_zigbee_read_attr_from_bindings
+ * @param endpoint Local endpoint that sent the read request
+ * @param cluster_id Cluster that was read
+ * @param payload Raw ZCL Read Attributes Response records
+ * @param payload_len Size of payload in bytes
+ */
+typedef void (*hal_read_attr_rsp_callback_t)(uint8_t endpoint,
+                                             uint16_t cluster_id,
+                                             const uint8_t *payload,
+                                             uint16_t payload_len);
+
+/**
+ * Register callback for answers to hal_zigbee_read_attr_from_bindings
+ * @param callback Function to call for each answer
+ */
+void hal_zigbee_register_on_read_attr_rsp_callback(
+    hal_read_attr_rsp_callback_t callback);
+
+/**
+ * Ask all bound devices (unicast and group bindings) for one attribute value.
+ * Only answers to the most recent request reach the callback.
+ * @param endpoint Source endpoint
+ * @param cluster_id Cluster to read
+ * @param attribute_id Attribute to read
+ * @return HAL_ZIGBEE_OK on success, error code otherwise (including platforms
+ *         that cannot receive the answers)
+ */
+hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
+                                                       uint16_t cluster_id,
+                                                       uint16_t attribute_id);
+
+/** Ask the parent for pending messages now instead of at the next poll.
+ *
+ * No-op for routers.
+ */
+void hal_zigbee_request_pending_data(void);
 
 /**
  * Send attribute report to bound devices (notify of state changes)

@@ -1,4 +1,4 @@
-#pragma pack(push, 1)
+﻿#pragma pack(push, 1)
 #include "tl_common.h"
 #include "zb_api.h"
 #include "zcl_cover_switch_config.h"
@@ -309,6 +309,23 @@ void hal_zigbee_register_on_attribute_change_callback(
 
 void hal_zigbee_register_on_zcl_activity_callback(hal_zcl_activity_callback_t callback) {
     zcl_activity_callback = callback;
+}
+
+void hal_zigbee_register_on_read_attr_rsp_callback(hal_read_attr_rsp_callback_t callback) {
+    (void)callback;
+}
+
+// Not implemented for Telink. The caller falls back to a plain command.
+hal_zigbee_status_t hal_zigbee_read_attr_from_bindings(uint8_t endpoint,
+                                                       uint16_t cluster_id,
+                                                       uint16_t attribute_id) {
+    (void)endpoint;
+    (void)cluster_id;
+    (void)attribute_id;
+    return HAL_ZIGBEE_ERR_SEND_FAILED;
+}
+
+void hal_zigbee_request_pending_data(void) {
 }
 
 // Internal interface functions
