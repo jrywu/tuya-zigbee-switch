@@ -9,6 +9,7 @@
 #include "hal/system.h"
 #include "hal/tasks.h"
 #include "hal/timer.h"
+#include "poll_control_cluster.h"
 #include "relay_cluster.h"
 #include "zigbee_commands.h"
 
@@ -982,6 +983,10 @@ static void switch_cluster_on_short_release(zigbee_switch_cluster *cluster) {
 }
 
 void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
+#ifdef END_DEVICE
+    poll_control_cluster_on_button_activity();
+#endif
+
     if (cluster->short_press_state == SHORT_PRESS_HELD_BACK) {
         hal_tasks_unschedule(&cluster->short_press_task);
         cluster->short_press_state = SHORT_PRESS_SECOND;
@@ -1018,6 +1023,10 @@ void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
 }
 
 void switch_cluster_on_button_release(zigbee_switch_cluster *cluster) {
+#ifdef END_DEVICE
+    poll_control_cluster_on_button_activity();
+#endif
+
     if (cluster->mode == ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE) {
         // Toggle does not support modes (RISE, SHORT, LONG)
         if (cluster->relay_mode != ZCL_ONOFF_CONFIGURATION_RELAY_MODE_DETACHED) {

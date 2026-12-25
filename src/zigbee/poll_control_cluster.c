@@ -24,6 +24,12 @@
 #define NON_BATTERY_SHORT_POLL_INTERVAL    1          // 250ms
 #define NON_BATTERY_FAST_POLL_TIMEOUT      (10 * 4)   // 10 seconds
 
+// After a join, the key exchange and the interview need quick replies.
+// After a button press, stay reachable for replies. A binding to a device with
+// an unknown short address needs the reply to an address request.
+#define JOIN_FAST_POLL_TIMEOUT      (30 * 4) // 30 seconds
+#define BUTTON_FAST_POLL_TIMEOUT    (3 * 4)  // 3 seconds
+
 #define QS_TO_MS(qs)    ((uint32_t)(qs) * 250)
 
 static const uint16_t poll_ctrl_cluster_revision = 0x01;
@@ -91,6 +97,18 @@ static void enter_fast_poll(zigbee_poll_control_cluster *cluster,
 static void exit_fast_poll(zigbee_poll_control_cluster *cluster) {
     cluster->in_fast_poll = false;
     hal_zigbee_set_poll_rate_ms(QS_TO_MS(cluster->long_poll_interval));
+}
+
+// Fast poll for at least this time. Does not shorten a fast poll that runs.
+static void extend_fast_poll(zigbee_poll_control_cluster *cluster,
+                             uint16_t timeout_qs) {
+    uint32_t end_ms = hal_millis() + QS_TO_MS(timeout_qs);
+
+    if (!cluster->in_fast_poll) {
+        enter_fast_poll(cluster, timeout_qs);
+    } else if ((int32_t)(end_ms - cluster->fast_poll_end_ms) > 0) {
+        cluster->fast_poll_end_ms = end_ms;
+    }
 }
 
 // ZCL activity callback
@@ -264,6 +282,8 @@ void poll_control_cluster_add_to_endpoint(zigbee_poll_control_cluster *cluster,
     poll_ctrl_instance        = cluster;
     cluster->endpoint         = endpoint->endpoint;
     cluster->in_fast_poll     = false;
+    cluster->was_joined       =
+        hal_zigbee_get_network_status() == HAL_ZIGBEE_NETWORK_JOINED;
     cluster->cluster_revision = 1;
 
     // Set defaults based on device type
@@ -323,11 +343,35 @@ void poll_control_cluster_add_to_endpoint(zigbee_poll_control_cluster *cluster,
     }
 }
 
+void poll_control_cluster_on_button_activity(void) {
+    if (poll_ctrl_instance == NULL)
+        return;
+
+    extend_fast_poll(poll_ctrl_instance, BUTTON_FAST_POLL_TIMEOUT);
+}
+
+// A device can leave and join again without a reboot. The long poll of the old
+// network is too slow for the new join, so start each join with a fast poll.
+static void fast_poll_during_join(zigbee_poll_control_cluster *cluster) {
+    hal_zigbee_network_status_t status = hal_zigbee_get_network_status();
+    bool                        joined = status == HAL_ZIGBEE_NETWORK_JOINED;
+
+    if (status == HAL_ZIGBEE_NETWORK_JOINING && !cluster->in_fast_poll) {
+        enter_fast_poll(cluster, cluster->fast_poll_timeout);
+    } else if (joined && !cluster->was_joined) {
+        extend_fast_poll(cluster, JOIN_FAST_POLL_TIMEOUT);
+    }
+    cluster->was_joined = joined;
+}
+
 void poll_control_cluster_update(void) {
     if (poll_ctrl_instance == NULL)
         return;
 
     zigbee_poll_control_cluster *cluster = poll_ctrl_instance;
+
+    fast_poll_during_join(cluster);
+
     if (cluster->in_fast_poll &&
         (int32_t)(hal_millis() - cluster->fast_poll_end_ms) >= 0) {
         if (hal_zigbee_get_network_status() != HAL_ZIGBEE_NETWORK_JOINED) {

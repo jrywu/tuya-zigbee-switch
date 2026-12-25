@@ -20,6 +20,7 @@ typedef struct {
     uint8_t              endpoint;
     bool                 in_fast_poll;
     uint32_t             fast_poll_end_ms;
+    bool                 was_joined;
 
     // Tasks
     hal_task_t           check_in_task;
@@ -32,6 +33,7 @@ void poll_control_cluster_add_to_endpoint(zigbee_poll_control_cluster *cluster,
                                           hal_zigbee_endpoint *endpoint,
                                           bool is_battery_device);
 void poll_control_cluster_update(void);
+void poll_control_cluster_on_button_activity(void);
 void poll_control_cluster_callback_attr_write(uint16_t attribute_id);
 
 #endif // END_DEVICE

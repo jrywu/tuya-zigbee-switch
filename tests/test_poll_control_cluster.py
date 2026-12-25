@@ -314,3 +314,60 @@ def test_zcl_activity_triggers_fast_poll(bat_device: Device):
     bat_device.call_zigbee_cmd(2, ZCL_CLUSTER_ON_OFF, ZCL_CMD_ONOFF_ON)
 
     assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
+
+
+NOT_JOINED = 0
+JOINED = 1
+JOINING = 2
+
+JOIN_FAST_POLL_TIMEOUT = 30 * 4  # 30 seconds
+BUTTON_FAST_POLL_TIMEOUT = 3 * 4  # 3 seconds
+
+
+def test_fast_poll_when_joining_again_without_reboot(bat_device: Device):
+    """A device that leaves and joins again must not keep the old long poll."""
+    bat_device.step_time(BATTERY_FAST_POLL_TIMEOUT * QS_TO_MS + 1)
+    assert_poll_rate(bat_device, BATTERY_LONG_POLL_INTERVAL)
+
+    bat_device.set_network(NOT_JOINED)
+    bat_device.step_time(100)
+    bat_device.set_network(JOINING)
+    bat_device.step_time(100)
+    assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
+
+    # A slow join keeps the fast poll
+    bat_device.step_time(60 * 1000)
+    assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
+
+    # The key exchange and the interview come after the join
+    bat_device.set_network(JOINED)
+    bat_device.step_time(JOIN_FAST_POLL_TIMEOUT * QS_TO_MS - 1000)
+    assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
+
+    bat_device.step_time(2000)
+    assert_poll_rate(bat_device, BATTERY_LONG_POLL_INTERVAL)
+
+
+def test_button_starts_short_fast_poll(bat_device: Device):
+    """After a press the device stays reachable for a few seconds."""
+    bat_device.step_time(BATTERY_FAST_POLL_TIMEOUT * QS_TO_MS + 1)
+    assert_poll_rate(bat_device, BATTERY_LONG_POLL_INTERVAL)
+
+    bat_device.press_button("A0")
+    assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
+
+    # A long hold can outlast the fast poll. The release starts it again.
+    bat_device.step_time(BUTTON_FAST_POLL_TIMEOUT * QS_TO_MS + 1)
+    assert_poll_rate(bat_device, BATTERY_LONG_POLL_INTERVAL)
+    bat_device.release_button("A0")
+    assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
+
+    bat_device.step_time(BUTTON_FAST_POLL_TIMEOUT * QS_TO_MS + 1)
+    assert_poll_rate(bat_device, BATTERY_LONG_POLL_INTERVAL)
+
+
+def test_button_does_not_shorten_fast_poll(bat_device: Device):
+    """A press during a longer fast poll keeps the longer time."""
+    bat_device.click_button("A0")
+    bat_device.step_time(BUTTON_FAST_POLL_TIMEOUT * QS_TO_MS + 1)
+    assert_poll_rate(bat_device, BATTERY_SHORT_POLL_INTERVAL)
