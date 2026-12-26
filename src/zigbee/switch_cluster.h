@@ -32,8 +32,8 @@ typedef struct {
     uint8_t              level_move_rate;
     uint8_t              level_move_direction;
     led_t *              indicator_led;
-    uint16_t             double_press_window_ms; // 0 = multi press off
-    uint8_t              short_press_cnt;        // Waiting for the window
+    uint16_t             double_press_window_ms; // 0 = double press off
+    bool                 short_press_held_back;  // A second press can follow
     hal_task_t           short_press_task;
 } zigbee_switch_cluster;
 

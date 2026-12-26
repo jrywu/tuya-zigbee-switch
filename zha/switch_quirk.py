@@ -131,7 +131,7 @@ class CustomOnOffConfigurationCluster(CustomCluster, OnOffConfiguration):
         )
 
 
-MULTI_PRESS_EVENTS = {7: "double_press", 10: "triple_press"}
+DOUBLE_PRESS = 7
 
 
 class CustomMultistateInputCluster(CustomCluster, MultistateInput):
@@ -143,11 +143,11 @@ class CustomMultistateInputCluster(CustomCluster, MultistateInput):
         cluster_revision: Final = foundation.ZCL_CLUSTER_REVISION_ATTR
         reporting_status: Final = foundation.ZCL_REPORTING_STATUS_ATTR
 
-    # Send an event for each double and triple press, for the device triggers
+    # Send an event for each double press, for the device triggers
     def _update_attribute(self, attrid, value):
         super()._update_attribute(attrid, value)
-        if attrid == self.AttributeDefs.present_value.id and value in MULTI_PRESS_EVENTS:
-            self.listener_event("zha_send_event", MULTI_PRESS_EVENTS[value], [])
+        if attrid == self.AttributeDefs.present_value.id and value == DOUBLE_PRESS:
+            self.listener_event("zha_send_event", "double_press", [])
 
 
 class CustomBasicCluster(CustomCluster, Basic):
@@ -728,7 +728,7 @@ for config in CONFIGS:
                 endpoint_id=endpoint_id,
                 reporting_config=ReportingConfig(min_interval=0, max_interval=300, reportable_change=1),
                 device_class=SensorDeviceClass.ENUM,
-                attribute_converter = lambda x: {0: "released", 1: "press", 2: "long_press", 3: "position_on", 4: "position_off", 7: "double_press", 10: "triple_press"}[int(x)]
+                attribute_converter = lambda x: {0: "released", 1: "press", 2: "long_press", 3: "position_on", 4: "position_off", 7: "double_press"}[int(x)]
             )
         )
     for endpoint_id in range(switch_cnt + 1, switch_cnt + min(relay_cnt, indicators_cnt) + 1):

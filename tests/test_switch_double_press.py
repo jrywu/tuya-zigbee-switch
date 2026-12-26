@@ -1,4 +1,4 @@
-"""Multi press: hold back short presses, send one action or one report."""
+"""Double press: hold back the first short press, report the double press only."""
 
 import pytest
 
@@ -96,8 +96,7 @@ def test_double_press_sends_only_the_report(device: Device):
     press(device)
     step(device, 1000)
     assert sent(device) == []
-    # 2 x (press, released), double press, released
-    assert reports(device) == 6
+    assert reports(device) == 5  # press, released, press, double press, released
     assert int(device.zcl_switch_get_multistate_value(EP)) == 0
 
 
@@ -111,56 +110,23 @@ def test_two_slow_presses_are_two_presses(device: Device):
     assert reports(device) == 4
 
 
-def test_double_press_waits_for_a_third_press(device: Device):
+def test_double_press_is_reported_immediately(device: Device):
     set_window(device, WINDOW_MS)
     device.clear_events()
     press(device)
     press(device)
-    step(device, WINDOW_MS - 50)
-    assert reports(device) == 4
-    step(device, 60)
-    assert reports(device) == 6
+    assert reports(device) == 5
+    assert sent(device) == []
 
 
-def test_triple_press_sends_only_the_report(device: Device):
+def test_three_presses_are_a_double_and_a_single(device: Device):
     set_window(device, WINDOW_MS)
     device.clear_events()
     for _ in range(3):
         press(device)
-    step(device, 1000)
-    assert sent(device) == []
-    assert reports(device) == 8  # 3 x (press, released), triple press, released
-    assert int(device.zcl_switch_get_multistate_value(EP)) == 0
-
-
-def test_more_presses_do_nothing(device: Device):
-    set_window(device, WINDOW_MS)
-    device.clear_events()
-    for _ in range(5):
-        press(device)
-    step(device, 1000)
-    assert sent(device) == []
-    assert reports(device) == 10
-    press(device)
     step(device, WINDOW_MS + 10)
     assert sent(device) == [ZCL_CMD_ONOFF_TOGGLE]
-
-
-def test_double_press_then_hold_reports_and_dims(device: Device):
-    set_window(device, WINDOW_MS)
-    device.clear_events()
-    press(device)
-    press(device)
-    device.press_button(PIN)
-    step(device, 1000)
-    # 2 x (press, released), press, double press, press, long press
-    assert reports(device) == 8
-    assert sent(device) == []
-    assert len(device.zcl_list_cmds(EP, ZCL_CLUSTER_LEVEL_CONTROL)) == 1
-    device.release_button(PIN)
-    step(device, 1000)
-    assert sent(device) == []
-    assert len(device.zcl_list_cmds(EP, ZCL_CLUSTER_LEVEL_CONTROL)) == 2
+    assert reports(device) == 7
 
 
 def test_press_then_hold_sends_press_and_dims(device: Device):

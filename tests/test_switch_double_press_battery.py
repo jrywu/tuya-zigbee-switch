@@ -1,4 +1,4 @@
-"""Multi press on battery switches: on by default.
+"""Double press on battery switches: on by default.
 
 A separate file, because the fixtures of test_switch_double_press.py start a
 router first. The end device build then finds another device type and leaves
