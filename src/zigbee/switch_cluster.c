@@ -24,14 +24,18 @@ const uint8_t  long_cluster_binded_mode_long = ZCL_ONOFF_CONFIGURATION_BINDED_MO
 #define MULTISTATE_POSITION_ON     3
 #define MULTISTATE_POSITION_OFF    4
 #define MULTISTATE_DOUBLE_PRESS    7
+#define MULTISTATE_TRIPLE_PRESS    10
 
-// Double press: with a window > 0, a short press is held back until the window
-// after the release ends. A second short press in this time replaces both
-// presses with one double press report.
-#define SHORT_PRESS_IDLE              0
-#define SHORT_PRESS_HELD_BACK         1 // Released, a second press can follow
-#define SHORT_PRESS_SECOND            2 // The second press is down
-#define DOUBLE_PRESS_WINDOW_MAX_MS    1000
+// Multi press: with a window > 0, short presses are counted until no other
+// press follows in the window after a release. One press does the normal
+// action. Two or three presses only send a report. More presses do nothing.
+#define DOUBLE_PRESS_WINDOW_MAX_MS        1000
+// Battery switches have it on by default. Other devices act immediately.
+#ifdef END_DEVICE
+#define DOUBLE_PRESS_WINDOW_DEFAULT_MS    300
+#else
+#define DOUBLE_PRESS_WINDOW_DEFAULT_MS    0
+#endif
 
 extern zigbee_relay_cluster relay_clusters[];
 extern uint8_t relay_clusters_cnt;
@@ -43,7 +47,7 @@ extern uint8_t switch_long_clusters_cnt;
 void switch_cluster_on_button_press(zigbee_switch_cluster *cluster);
 void switch_cluster_on_button_release(zigbee_switch_cluster *cluster);
 void switch_cluster_on_button_long_press(zigbee_switch_cluster *cluster);
-static void switch_cluster_short_press_timeout(void *arg);
+static void switch_cluster_finish_short_presses(void *arg);
 static void group_toggle_prepare(uint8_t endpoint);
 static void switch_cluster_load_double_press_window(
     zigbee_switch_cluster *cluster);
@@ -140,8 +144,8 @@ void switch_cluster_add_to_endpoint(zigbee_switch_cluster *cluster,
     cluster->button->callback_param = cluster;
 
     switch_cluster_load_double_press_window(cluster);
-    cluster->short_press_state        = SHORT_PRESS_IDLE;
-    cluster->short_press_task.handler = switch_cluster_short_press_timeout;
+    cluster->short_press_cnt          = 0;
+    cluster->short_press_task.handler = switch_cluster_finish_short_presses;
     cluster->short_press_task.arg     = cluster;
     hal_tasks_init(&cluster->short_press_task);
     if (cluster->action == ZCL_ONOFF_CONFIGURATION_SWITCH_ACTION_TOGGLE_GROUP) {
@@ -956,29 +960,45 @@ static void switch_cluster_short_press_action(zigbee_switch_cluster *cluster) {
     }
 }
 
-// No second press came: do the action of the short press now
-static void switch_cluster_short_press_timeout(void *arg) {
-    zigbee_switch_cluster *cluster = (zigbee_switch_cluster *)arg;
+static void switch_cluster_report_multi_press(zigbee_switch_cluster *cluster,
+                                              uint16_t event) {
+    uint16_t previous = cluster->multistate_state;
 
-    if (cluster->short_press_state == SHORT_PRESS_HELD_BACK) {
-        cluster->short_press_state = SHORT_PRESS_IDLE;
+    cluster->multistate_state = event;
+    hal_zigbee_notify_attribute_changed(cluster->endpoint,
+                                        ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
+                                        ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE, true);
+    // Report the button state again, so that the next event is a change
+    cluster->multistate_state = previous;
+    hal_zigbee_notify_attribute_changed(cluster->endpoint,
+                                        ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
+                                        ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE, true);
+}
+
+// No other press can follow: do what the counted short presses mean
+static void switch_cluster_finish_short_presses(void *arg) {
+    zigbee_switch_cluster *cluster = (zigbee_switch_cluster *)arg;
+    uint8_t presses = cluster->short_press_cnt;
+
+    cluster->short_press_cnt = 0;
+    if (presses == 1) {
         switch_cluster_short_press_action(cluster);
+    } else if (presses == 2) {
+        switch_cluster_report_multi_press(cluster, MULTISTATE_DOUBLE_PRESS);
+    } else if (presses == 3) {
+        switch_cluster_report_multi_press(cluster, MULTISTATE_TRIPLE_PRESS);
     }
 }
 
-static void switch_cluster_on_short_release(zigbee_switch_cluster *cluster) {
-    if (cluster->short_press_state == SHORT_PRESS_SECOND) {
-        cluster->short_press_state = SHORT_PRESS_IDLE;
-        cluster->multistate_state  = MULTISTATE_DOUBLE_PRESS;
-        hal_zigbee_notify_attribute_changed(
-            cluster->endpoint, ZCL_CLUSTER_MULTISTATE_INPUT_BASIC,
-            ZCL_ATTR_MULTISTATE_INPUT_PRESENT_VALUE, true);
-    } else if (cluster->double_press_window_ms > 0) {
-        cluster->short_press_state = SHORT_PRESS_HELD_BACK;
+static void switch_cluster_count_short_press(zigbee_switch_cluster *cluster) {
+    if (cluster->short_press_cnt < UINT8_MAX) {
+        cluster->short_press_cnt++;
+    }
+    if (cluster->double_press_window_ms > 0) {
         hal_tasks_schedule(&cluster->short_press_task,
                            cluster->double_press_window_ms);
     } else {
-        switch_cluster_short_press_action(cluster);
+        switch_cluster_finish_short_presses(cluster);
     }
 }
 
@@ -987,9 +1007,8 @@ void switch_cluster_on_button_press(zigbee_switch_cluster *cluster) {
     poll_control_cluster_on_button_activity();
 #endif
 
-    if (cluster->short_press_state == SHORT_PRESS_HELD_BACK) {
+    if (cluster->short_press_cnt > 0) {
         hal_tasks_unschedule(&cluster->short_press_task);
-        cluster->short_press_state = SHORT_PRESS_SECOND;
     }
 
     if (cluster->mode == ZCL_ONOFF_CONFIGURATION_SWITCH_TYPE_TOGGLE) {
@@ -1042,7 +1061,7 @@ void switch_cluster_on_button_release(zigbee_switch_cluster *cluster) {
     }
 
     if (cluster->multistate_state != MULTISTATE_LONG_PRESS) {
-        switch_cluster_on_short_release(cluster);
+        switch_cluster_count_short_press(cluster);
     } else {
         // This is end of long press, send zcl_level stop
         switch_cluster_level_stop(cluster, get_long_press_cluster(cluster));
@@ -1060,10 +1079,9 @@ void switch_cluster_on_button_long_press(zigbee_switch_cluster *cluster) {
         return;
     }
 
-    // A short press and then a hold: the short press is still due
-    if (cluster->short_press_state == SHORT_PRESS_SECOND) {
-        cluster->short_press_state = SHORT_PRESS_IDLE;
-        switch_cluster_short_press_action(cluster);
+    // Short presses and then a hold: the short presses are still due
+    if (cluster->short_press_cnt > 0) {
+        switch_cluster_finish_short_presses(cluster);
     }
 
     zigbee_switch_long_cluster *long_cluster = get_long_press_cluster(cluster);
@@ -1154,14 +1172,14 @@ void switch_cluster_on_write_attr(zigbee_switch_cluster *cluster,
 
 static void switch_cluster_load_double_press_window(
     zigbee_switch_cluster *cluster) {
-    uint16_t window_ms = 0;
+    uint16_t window_ms = DOUBLE_PRESS_WINDOW_DEFAULT_MS;
 
     hal_nvm_status_t st = hal_nvm_read(
         NV_ITEM_SWITCH_DOUBLE_PRESS_WINDOW(cluster->switch_idx),
         sizeof(window_ms), (uint8_t *)&window_ms);
 
     if (st != HAL_NVM_SUCCESS || window_ms > DOUBLE_PRESS_WINDOW_MAX_MS) {
-        window_ms = 0;
+        window_ms = DOUBLE_PRESS_WINDOW_DEFAULT_MS;
     }
     cluster->double_press_window_ms = window_ms;
 }
